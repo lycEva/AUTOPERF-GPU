@@ -203,15 +203,23 @@ def parse_pmon(text):
     pmon prints one row per (GPU, process): gpu idx, pid, type, sm, mem, enc,
     dec, jpg, ofa, fb, ccpm, command. `sm` is the SM (compute) utilization of
     that process during the sample; an idle process reports `-`, which is a
-    genuine zero, not missing data.
+    genuine zero, not missing data. A device with no process at all is reported
+    as one all-`-` row without a PID: documented output, so it is skipped
+    instead of failing the sample. A whole box can legitimately be idle.
     """
     sm = {}
-    rows = 0
+    rows = idle_devices = 0
     for line in text.splitlines():
         stripped = line.strip()
         if not stripped or stripped.startswith('#'):
             continue
         parts = stripped.split()
+        # An idle device is documented output, not a process row: pmon reports
+        # every metric as '-' when no process runs on that GPU. It carries no
+        # PID, so it cannot contribute to any process's sm%.
+        if len(parts) >= 2 and parts[0].isdigit() and parts[1] == '-':
+            idle_devices += 1
+            continue
         if len(parts) < 4 or not parts[0].isdigit() or not parts[1].isdigit():
             raise ValueError('unrecognized nvidia-smi pmon row: ' + line[:120])
         pid = int(parts[1])
@@ -227,7 +235,9 @@ def parse_pmon(text):
                 raise ValueError('invalid pmon sm value for PID {}: {}'.format(pid, field[:20]))
         sm[pid] = sm.get(pid, 0.0) + value
         rows += 1
-    if not rows and text.strip() and 'pid' not in text.split('pid', 1)[0][:200]:
+    # No process anywhere is a zero reading, not a schema change: idle-device
+    # rows prove the output was understood.
+    if not rows and not idle_devices and text.strip() and 'pid' not in text.split('pid', 1)[0][:200]:
         raise ValueError('unrecognized nvidia-smi pmon output (not a zero reading)')
     return sm
 
@@ -244,7 +254,22 @@ class Sampler:
         self.previous = {}
 
     def sample(self):
-        """One round for every container; the GPU probes are shared."""
+        """One round for every container; the GPU probes are shared.
+
+        CPU is a rate, so it needs the previous reading of the same PID. A
+        service that forks per request (a PDF/OCR worker pool, for instance)
+        creates and destroys processes between two rounds, and that churn is
+        normal -- it must not be reported as a sampling failure:
+
+          * a PID that exits after `docker top` listed it is skipped; the
+            snapshot is a moment behind /proc and the process was alive when
+            it was listed;
+          * a PID seen for the first time has no rate yet, so it contributes
+            nothing this round instead of blanking the whole container;
+          * only a tree whose PIDs are ALL unreadable is a real fault (the
+            `docker top` PID list and `PROC_ROOT` disagree), and that stays a
+            `partial`.
+        """
         outputs = commands(self.containers, self.timeout, self.stop)
         count = len(self.containers)
         tops = [parse_top(text) for text in outputs[:count]]
@@ -263,7 +288,9 @@ class Sampler:
                       # 计入，不是 cgroup 内存）。
                       'memory_gib': sum(top[p][1] for p in tree) / 1048576.0}
             cpu = 0.0
-            warmup = False
+            readable = 0
+            measured = 0
+            vanished = 0
             failures = []
             # CPU is the whole service process tree, not only the GPU holders: a
             # master/entrypoint/sidecar burns CPU too and must count in both cases.
@@ -274,23 +301,42 @@ class Sampler:
                     stat = (self.proc_root / str(pid) / 'stat').read_text()
                     fields = stat[stat.rfind(')') + 2:].split()
                     ticks, start = int(fields[11]) + int(fields[12]), fields[19]
-                    now = time.monotonic()
-                    current[(container, pid)] = (ticks, start, now)
-                    old = self.previous.get((container, pid))
-                    if old and start == old[1] and now > old[2] and ticks >= old[0]:
-                        cpu += (ticks - old[0]) * 100.0 / self.hz / (now - old[2])
-                    else:
-                        warmup = True
+                except FileNotFoundError:
+                    # Exited between `docker top` and this read: ordinary process
+                    # churn, not a monitoring failure. Counting it as one turned a
+                    # per-request worker pool into dozens of `partial` samples.
+                    vanished += 1
+                    continue
                 except (OSError, ValueError, IndexError) as exc:
                     failures.append('{} PID {} CPU unavailable: {}'.format(container, pid, exc))
-            values['cpu_pct'] = None if warmup or failures else cpu
+                    continue
+                now = time.monotonic()
+                readable += 1
+                current[(container, pid)] = (ticks, start, now)
+                old = self.previous.get((container, pid))
+                if old and start == old[1] and now > old[2] and ticks >= old[0]:
+                    cpu += (ticks - old[0]) * 100.0 / self.hz / (now - old[2])
+                    measured += 1
+            # `measured` counts the PIDs whose rate is actually known this round: a
+            # freshly seen PID contributes nothing yet, but it no longer wipes out
+            # the reading of the PIDs that were already being measured.
+            if vanished and not readable and not failures:
+                # Not one PID of the tree could be read: the PID list and the
+                # process table disagree, which a wrong PROC_ROOT or a stale
+                # docker daemon produces too. Never let that pass as churn.
+                failures.append(
+                    '{}: all {} PID(s) from docker top were gone before {} was read; '
+                    'check that the PID list and the process table describe the same host'
+                    .format(container, vanished, self.proc_root))
+            values['cpu_pct'] = None if failures or not measured else cpu
             # "No GPU holder" is the more important signal than a missing CPU
-            # baseline, so it wins; CPU stays empty until the baseline exists.
+            # baseline, so it wins; CPU stays empty only while no PID of the tree
+            # has a baseline at all.
             if failures:
                 status = 'partial'
             elif not matched:
                 status = 'no_gpu_processes'
-            elif warmup:
+            elif not measured:
                 status = 'warmup'
             else:
                 status = 'ok'

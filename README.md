@@ -208,8 +208,9 @@ bash apply_server_config.sh ./server_config.json svc-b svc-b 2 4 \
 - **CPU/内存按「容器主进程树」，显存两项按「占卡进程」**（容器 PID ∩ GPU 进程 PID）。`docker exec` 出来的临时 shell 不属于服务树，不计入。
 - `vram_pct` 是 SM 计算利用率，不是显存占比；显存用了多少看 `vram_mib`。多卡多进程累加可 >100%。
 - 没有占卡进程时状态 `no_gpu_processes`，显存记 0，CPU/内存照常统计。
+- CPU 是增量速率，进程在 `docker top` 快照与读 `/proc` 之间退出属于正常现象（按请求 fork 子进程池的服务每轮都会发生）：这种 PID 直接跳过，不算失败。只有整棵树的 PID **一个都读不到**才判 `partial`，因为那说明 PID 列表和 `/proc` 对不上（PID/命名空间映射错、docker daemon 陈旧），而不是抖动。
 - 每轮并行跑 3 条命令（`docker top` + 两条 `nvidia-smi`），共用 `--monitor-timeout`；超时时相关字段**留空**并记 `timeout`，绝不填 0。`--monitor-interval` 是起点间隔，错过就跳，不补采。
-- 状态值：`ok` / `warmup`（CPU 需基线，留空）/ `partial` / `no_gpu_processes` / `timeout` / `error`。
+- 状态值：`ok` / `warmup`（**整棵树**都还没有 CPU 基线，留空；个别新出现的子进程只丢它自己的这一轮增量，不会把整个容器置空）/ `partial` / `no_gpu_processes` / `timeout` / `error`。
 - 施压前先成功采样一次（写 `ready.json`），预检失败**不施压**但保留失败 CSV 与日志；监控意外退出会立即停 JMeter。
 
 ---

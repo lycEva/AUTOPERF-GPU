@@ -87,6 +87,8 @@ class DirectMonitoringTests(unittest.TestCase):
             import fcntl, json, os, pathlib, shutil, subprocess, sys, time
             PROCS = __GPU_PROCS__
             INDEX = __GPU_INDEX__
+            # Verbatim what pmon prints for a device that runs no process.
+            IDLE_ROW = "%d            -          -        -         -         -         -          -        -"
             name = pathlib.Path(sys.argv[0]).name
             args = sys.argv[1:]
             kwargs = {}
@@ -155,6 +157,16 @@ class DirectMonitoringTests(unittest.TestCase):
                 else:
                     pids = (111, 112, 333)
                 pids = (100, 900) + pids  # 100 = init/root, 900 = stray docker-exec shell
+                # Worker churn: a process the service creates and destroys per
+                # request. "churn" lists one that is already gone when the CPU
+                # snapshot is read; "churn_new_child" shows a brand-new PID every
+                # round, which has no CPU baseline yet.
+                gone = set()
+                if mode == "churn":
+                    gone.add(555)
+                    pids = pids + (555,)
+                elif mode == "churn_new_child":
+                    pids = pids + (600 + count,)
                 print("PID PPID RSS")
                 for pid in pids:
                     fields = ["S"] + ["0"] * 49
@@ -169,7 +181,14 @@ class DirectMonitoringTests(unittest.TestCase):
                         ticks = 20 + 200 * count
                     fields[11], fields[12], fields[19] = str(ticks), "10", str(pid * 10)
                     folder = pathlib.Path(os.environ["PROC_ROOT"]) / str(pid)
-                    if mode == "missing_proc_after_first" and count > 1:
+                    if pid in gone:
+                        # Listed by docker top, but already exited by the time the
+                        # CPU snapshot is read -- exactly the churn under test.
+                        try:
+                            (folder / "stat").unlink()
+                        except OSError:
+                            pass
+                    elif mode == "missing_proc_after_first" and count > 1:
                         try:
                             (folder / "stat").unlink()
                         except OSError:
@@ -184,6 +203,8 @@ class DirectMonitoringTests(unittest.TestCase):
             elif kwargs.get("kind") == "apps":
                 if mode == "unknown":
                     print("GPU process table schema changed; unsupported driver")
+                elif mode == "all_idle":
+                    print("No running processes found")
                 else:
                     for pid, (uuid, used, sm) in PROCS.items():
                         print("%d, %s, %d" % (pid, uuid, used))
@@ -193,8 +214,16 @@ class DirectMonitoringTests(unittest.TestCase):
                 else:
                     print("# gpu   pid  type    sm    mem    enc    dec    jpg    ofa     fb   ccpm  command")
                     print("# Idx     #   C/G     %      %      %      %      %      %     MB     MB  name")
-                    for pid, (uuid, used, sm) in PROCS.items():
-                        print("%d %7d C %5s - - - - - %5d 0 mock-worker" % (INDEX[uuid], pid, sm, used))
+                    if mode == "all_idle":
+                        # Nobody holds a GPU: pmon answers with one '-' row per device.
+                        for index in sorted(INDEX.values()):
+                            print(IDLE_ROW % index)
+                    else:
+                        for pid, (uuid, used, sm) in PROCS.items():
+                            print("%d %7d C %5s - - - - - %5d 0 mock-worker" % (INDEX[uuid], pid, sm, used))
+                        if mode == "idle_device":
+                            # A GPU no container uses: one extra all-'-' row.
+                            print(IDLE_ROW % (max(INDEX.values()) + 1))
             event(stage="end", count=count)
         '''
         mock = (mock.replace("__GPU_PROCS__", repr({pid: (uuid, used, sm)
@@ -488,6 +517,40 @@ class DirectMonitoringTests(unittest.TestCase):
         self.assertIs(json.loads((output / "ready.json").read_text())["ok"], False)
         self.status(output)
 
+    def test_pid_gone_after_snapshot_is_churn_not_failure(self):
+        # A service that forks per request (PDF/OCR worker pool) destroys its
+        # children right after `docker top` listed them. That race is normal: it
+        # must not corrupt the run -- CPU keeps being reported, no `partial`,
+        # and the run stays healthy.
+        self.env["MOCK_DOCKER_MODE"] = "churn"
+        result, output = self.run_collector()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        rows = self.rows(output)
+        self.assertGreaterEqual(len(rows), 3)
+        self.assertEqual(rows[0]["cpu_pct"], "")
+        for row in rows[1:]:
+            self.assertEqual(row["status"], "ok", row)
+            self.assertGreater(float(row["cpu_pct"]), 0, row)
+        self.assertFalse(any(row["error"] for row in rows))
+        status = self.status(output)
+        self.assertIs(status["healthy"], True)
+        self.assertEqual(status["failed_samples"], 0)
+
+    def test_new_pid_without_baseline_does_not_blank_the_whole_tree(self):
+        # A PID seen for the first time has no rate of its own; the PIDs that
+        # already had a baseline must still produce a CPU reading instead of the
+        # whole container dropping to `warmup` (and an empty CPU column).
+        self.env["MOCK_DOCKER_MODE"] = "churn_new_child"
+        result, output = self.run_collector()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        rows = self.rows(output)
+        self.assertGreaterEqual(len(rows), 3)
+        self.assertEqual(rows[0]["cpu_pct"], "")
+        for row in rows[1:]:
+            self.assertEqual(row["status"], "ok", row)
+            self.assertGreater(float(row["cpu_pct"]), 0, row)
+        self.assertFalse(any(row["error"] for row in rows))
+
     def test_missing_proc_cpu_remains_missing_after_warmup(self):
         self.env["MOCK_DOCKER_MODE"] = "missing_proc_after_first"
         result, output = self.run_collector()
@@ -510,6 +573,33 @@ class DirectMonitoringTests(unittest.TestCase):
             self.assertEqual(float(row["vram_mib"]), 0)
             self.assertEqual(float(row["vram_pct"]), 0)
         self.assertTrue(any(row["cpu_pct"] for row in rows[1:]))
+        self.status(output)
+
+    def test_idle_device_row_is_not_a_schema_error(self):
+        # pmon answers a device that runs no process with one all-'-' row. That
+        # is documented output and must not be parsed as a process row, or a
+        # single idle card (the normal case for a one-GPU service on a many-GPU
+        # box) fails every sample and with it the whole run's preflight.
+        self.env["MOCK_GPU_MODE"] = "idle_device"
+        result, output = self.run_collector(container="worker-b")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        rows = self.rows(output)
+        for row in rows:
+            self.assertAlmostEqual(float(row["vram_pct"]), 22)
+        for row in rows[1:]:
+            self.assertEqual(row["status"], "ok", row)
+        self.assertIs(json.loads((output / "ready.json").read_text())["ok"], True)
+        self.status(output)
+
+    def test_all_devices_idle_is_a_zero_reading_not_an_error(self):
+        self.env["MOCK_GPU_MODE"] = "all_idle"
+        result, output = self.run_collector(container="worker-a")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        for row in self.rows(output):
+            self.assertEqual(row["status"], "no_gpu_processes", row)
+            self.assertEqual(float(row["vram_mib"]), 0)
+            self.assertEqual(float(row["vram_pct"]), 0)
+        self.assertIs(json.loads((output / "ready.json").read_text())["ok"], True)
         self.status(output)
 
     def test_shared_deadline_kills_all_command_process_groups(self):
