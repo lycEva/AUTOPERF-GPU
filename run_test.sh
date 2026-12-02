@@ -58,7 +58,8 @@ USAGE='用法: gputest run <jmx路径> <结果目录> <容器名> <线程数> <�
   持续秒数      正式测量时长，正整数（不含预热）
 
 选项:
-  --service <名>              必传，服务名（ports.json 的 key），决定 JMX 端口
+  --service <名>              必传，服务名（ports.json 的 key），决定 JMX 端口；
+                              也接受 glob（fs*）和镜像名（ai-fs-serving-rs → fs）
   --port <端口>               1-65535，优先级最高（只改运行副本）
   --ports-config <文件>       换一份端口配置（本地路径）
   --warmup <秒>               预热时长，非负整数，默认 0
@@ -68,7 +69,8 @@ USAGE='用法: gputest run <jmx路径> <结果目录> <容器名> <线程数> <�
   --server-config <文件>      本地 server_config.json，与下面两项一起给出才改配置
   --config-workers <整数>     写入服务配置的 workers
   --config-threads <整数>     写入服务配置的 threads
-  --config-target-path <路径> 容器内目标路径，默认 /hexapp/ai-<服务名>-serving/conf/server_config.json
+  --config-target-path <路径> 容器内目标路径，默认 /hexapp/<服务名目录>/conf/server_config.json
+                              （镜像名 ai-fs-serving-rs 用其自身作目录，其余按 ai-<服务名>-serving）
   --config-wait <秒>          重启后等端口就绪上限，默认 30；0 表示不等
   --config-settle <秒>        就绪后再稳定几秒，默认 5
   -h, --help                  显示这份帮助'
@@ -135,7 +137,8 @@ fi
 if [ -z "$SERVICE" ]; then
   echo "❌ --service 必传（服务名，见 ports.json）" >&2; exit 1
 fi
-if [[ ! "$SERVICE" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
+# 允许：精确名 fs、glob fs*、镜像名 ai-fs-serving-rs、完整镜像地址（含 :tag）。
+if [[ ! "$SERVICE" =~ ^[A-Za-z0-9*?][][A-Za-z0-9_.@:/*?[-]*$ ]]; then
   echo "❌ 服务名格式错误: ${SERVICE}" >&2; exit 1
 fi
 python3 -c 'import math,sys; values=[float(x) for x in sys.argv[1:]]; sys.exit(0 if all(math.isfinite(x) and x>0 for x in values) else 1)' \

@@ -5,7 +5,9 @@
 #   ./update_server_config.sh <server_config.json_path> <container_name> <service_name> <workers> <threads> \
 #     [--target-path /容器内/绝对路径/server_config.json]
 #
-# 默认容器内目标路径：/hexapp/ai-<service_name>-serving/conf/server_config.json
+# 默认容器内目标路径：/hexapp/ai-<service_name>-serving/conf/server_config.json；
+# 服务名/镜像名形如 ai-<x>-serving[-后缀]（如 ai-fs-serving-rs）时，容器内目录就是
+# 它本身，即 /hexapp/ai-fs-serving-rs/conf/server_config.json。
 # 服务不在这个约定路径时，用 --target-path（或环境变量 TARGET_PATH）指定；
 # 目标目录不存在会自动创建。
 #
@@ -31,6 +33,7 @@ This script will:
   1. Update "workers" and "threads" in the local server_config.json
   2. Copy the file into the container at:
      --target-path 给出的路径，或默认 /hexapp/ai-<service_name>-serving/conf/server_config.json
+     （服务名/镜像名是 ai-<x>-serving[-后缀] 时用其自身作目录）
      （目标目录不存在会自动 mkdir -p）
   3. Restart the target Docker container
 
@@ -65,7 +68,32 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ -z "$target_path" ]]; then
-  target_path="/hexapp/ai-${service_name}-serving/conf/server_config.json"
+  # 通用规则（不针对任何具体服务）：ai-<x>-serving[-后缀] 这种镜像名，容器内目录
+  # 就是它自己（ai-fs-serving-rs → /hexapp/ai-fs-serving-rs）；其余按
+  # ai-<服务名>-serving 约定。
+  tdir=${service_name##*/}
+  tdir=${tdir%%@*}
+  tdir=${tdir%%:*}
+  # 去掉前后空白，和 python 版 strip() 保持一致
+  tdir="${tdir#"${tdir%%[![:space:]]*}"}"
+  tdir="${tdir%"${tdir##*[![:space:]]}"}"
+  if [[ -z "$tdir" || "$tdir" == "." || "$tdir" == ".." ]]; then
+    echo "❌ 服务名 '$service_name' 无法推导容器内目录；请用 --target-path 指定" >&2
+    exit 1
+  fi
+  if [[ "$tdir" == *"*"* || "$tdir" == *"?"* || "$tdir" == *"["* ]]; then
+    echo "❌ 服务名 '$service_name' 含通配符，无法推导容器内目录；请用 --target-path 指定" >&2
+    exit 1
+  fi
+  if [[ "$tdir" =~ ^ai-.+-serving([._-].*)?$ ]]; then
+    target_path="/hexapp/${tdir}/conf/server_config.json"
+  elif [[ "$tdir" == ai-* || "$tdir" == *-serving* ]]; then
+    echo "❌ 服务名 '$service_name' 不像 ai-<服务名>-serving，无法推导容器内目录；请用 --target-path 指定" >&2
+    exit 1
+  else
+    # 只用最后一段（tdir），绝不把带 / 的原值拼进容器内路径
+    target_path="/hexapp/ai-${tdir}-serving/conf/server_config.json"
+  fi
 fi
 if [[ "$target_path" != /* ]]; then
   echo "❌ 目标路径必须是容器内绝对路径: $target_path" >&2

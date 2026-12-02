@@ -124,7 +124,8 @@ gputest run —— 一键压测
   正式测量秒数   不含预热的正式测量时长（正整数）
 
 必传选项:
-  --service <名>              服务名（ports.json 的 key），决定 JMX 端口
+  --service <名>              服务名（ports.json 的 key），决定 JMX 端口；
+                              也接受 glob（fs*）和镜像名（ai-fs-serving-rs → fs）
 
 可选:
   --port <端口>               1–65535，优先级最高（只改运行副本）
@@ -136,7 +137,9 @@ gputest run —— 一键压测
   --server-config <文件>      本地 server_config.json；与下面两项一起给出才改配置
   --config-workers <整数>     写进服务配置的 workers
   --config-threads <整数>     写进服务配置的 threads
-  --config-target-path <路径> 容器内目标路径，默认 /hexapp/ai-<服务名>-serving/conf/server_config.json
+  --config-target-path <路径> 容器内目标路径，默认 /hexapp/<目录>/conf/server_config.json
+                              （镜像名 ai-fs-serving-rs 用自身作目录，其余按 ai-<服务名>-serving；
+                               目录约定以服务为准，现场不符时必须显式指定）
   --config-wait <秒>          重启后等端口就绪的上限，默认 30；0 表示不等
   --config-settle <秒>        就绪后再稳定几秒，默认 5
   -h, --help                  显示这份帮助
@@ -183,10 +186,11 @@ gputest config —— 只改服务配置并等就绪（不压测）
 用法:
   gputest config <server_config.json> <容器名> <服务名> <workers> <threads> [选项]
 
-  --target-path <路径>   容器内绝对路径（默认 /hexapp/ai-<服务名>-serving/conf/server_config.json）
+  --target-path <路径>   容器内绝对路径（默认按服务名推导：镜像名 ai-fs-serving-rs
+                         用自身作目录，其余为 /hexapp/ai-<服务名>-serving/conf/server_config.json）
   --wait <秒>            等端口就绪上限，默认 30；0 表示不等
   --settle <秒>          就绪后再稳定几秒，默认 5
-  --port <端口>          覆盖端口（否则查 ports.json[服务名]）
+  --port <端口>          覆盖端口（否则查 ports.json[服务名]，服务名可写 fs*、ai-fs-serving-rs）
   --ports-config <文件>  换一份端口配置
   --run-dir <目录>       额外归档 server_config.json / config_change.json
 

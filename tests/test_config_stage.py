@@ -39,9 +39,14 @@ def event(stage, **extra):
 event("start")
 mode = os.environ.get("MOCK_DOCKER_MODE", "ok")
 if args[:1] == ["exec"]:
-    if args[2:4] != ["mkdir", "-p"] or len(args) != 5:
+    if args[2:4] == ["mkdir", "-p"] and len(args) == 5:
+        (root / args[4].strip("/")).mkdir(parents=True, exist_ok=True)
+    elif args[2:4] == ["sh", "-c"] and len(args) == 7:
+        # 目录探测：docker exec <c> sh -c 'test -d "$1" ...' _ <dir>
+        probe = root / args[6].strip("/")
+        print("yes" if probe.is_dir() else "no")
+    else:
         sys.exit("unexpected docker exec: " + " ".join(args))
-    (root / args[4].strip("/")).mkdir(parents=True, exist_ok=True)
 elif args[:1] == ["cp"]:
     if len(args) != 3:
         sys.exit("unexpected docker cp: " + " ".join(args))
@@ -160,6 +165,15 @@ class ApplyServerConfigTests(unittest.TestCase):
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                               timeout=kwargs.pop("timeout", 40), **kwargs)
 
+    def apply_raw(self, *args, **kwargs):
+        """同 apply，但位置参数由用例自己给（换服务名 / 容器名）。"""
+        command = ["bash", str(self.project / "apply_server_config.sh"), *args]
+        env = dict(self.env)
+        env.update(kwargs.pop("env", {}))
+        return subprocess.run(command, cwd=str(self.base), env=env, text=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              timeout=kwargs.pop("timeout", 40), **kwargs)
+
     def records(self):
         if not self.events.exists():
             return []
@@ -242,6 +256,20 @@ class ApplyServerConfigTests(unittest.TestCase):
         result = self.apply("--run-dir", str(self.run_dir), "--wait", "5")
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn("fs", result.stdout)
+        # 端口解析必须在 cp/restart 之前失败：容器不能被改过
+        self.assertEqual(self.records(), [], "解析失败时不应碰 docker")
+        self.assertFalse((self.run_dir / "config_change.json").exists())
+
+    def test_unresolvable_service_fails_before_the_container_is_touched(self):
+        # 镜像名不在 ports.json 里：先报端口错，绝不能先 cp+restart 再报错
+        self.write_ports({"bsocr": closed_port()})
+        result = self.apply_raw(str(self.config), "svc-rs", "ai-nosuch-serving-rs", "2", "4",
+                                "--run-dir", str(self.run_dir), "--wait", "5")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("没有服务名", result.stdout)
+        self.assertEqual(self.records(), [], "解析失败时不应碰 docker")
+        self.assertEqual(json.loads(self.config.read_text(encoding="utf-8"))["workers"], 1,
+                         "本地配置也不该被改")
 
     def test_restart_failure_stops_before_the_probe(self):
         listener = self.start_listener()
@@ -272,6 +300,87 @@ class ApplyServerConfigTests(unittest.TestCase):
         self.assertEqual((copied["workers"], copied["threads"]), (2, 4))
         change = json.loads((self.run_dir / "config_change.json").read_text(encoding="utf-8"))
         self.assertEqual(change["target_path"], "/opt/app/conf/server_config.json")
+
+    def test_image_style_service_name_uses_its_own_container_dir(self):
+        # 现场实况：容器里目录是 /hexapp/ai-fs-serving-rs（没有 -serving 后缀）
+        listener = self.start_listener()
+        self.write_ports({"fs": listener.port})
+        result = self.apply_raw(str(self.config), "svc-rs", "ai-fs-serving-rs", "2", "4",
+                                "--run-dir", str(self.run_dir), "--wait", "20", "--settle", "0")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        copied = json.loads(
+            (self.container_root / "hexapp/ai-fs-serving-rs/conf/server_config.json")
+            .read_text(encoding="utf-8"))
+        self.assertEqual((copied["workers"], copied["threads"]), (2, 4))
+        self.assertFalse(self.container_copy().exists(),
+                         "不应写到 ai-fs-serving 这个约定目录")
+        change = json.loads((self.run_dir / "config_change.json").read_text(encoding="utf-8"))
+        self.assertEqual(change["target_path"],
+                         "/hexapp/ai-fs-serving-rs/conf/server_config.json")
+        # 端口仍按归一化后的服务名查表（fs）
+        self.assertEqual(change["readiness_port"], listener.port)
+
+    def test_missing_image_dir_falls_back_to_the_serving_convention(self):
+        # --service ai-bsocr-serving-rs 而容器里的目录其实是 ai-bsocr-serving：
+        # 探测到前者不存在就改用后者，不把配置写到新建的空目录里
+        listener = self.start_listener()
+        self.write_ports({"bsocr": listener.port})
+        real = self.container_root / "hexapp/ai-bsocr-serving/conf"
+        real.mkdir(parents=True)
+        result = self.apply_raw(str(self.config), "bsocr_3", "ai-bsocr-serving-rs", "2", "4",
+                                "--run-dir", str(self.run_dir), "--wait", "20", "--settle", "0")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        copied = json.loads((real / "server_config.json").read_text(encoding="utf-8"))
+        self.assertEqual((copied["workers"], copied["threads"]), (2, 4))
+        self.assertFalse((self.container_root / "hexapp/ai-bsocr-serving-rs").exists(),
+                         "不应在错误目录里新建一棵树")
+        change = json.loads((self.run_dir / "config_change.json").read_text(encoding="utf-8"))
+        self.assertEqual(change["target_path"],
+                         "/hexapp/ai-bsocr-serving/conf/server_config.json")
+        self.assertIn("改用后者", result.stdout)
+
+    def test_derived_dir_that_exists_is_used_as_is(self):
+        listener = self.start_listener()
+        self.write_ports({"bsocr": listener.port})
+        own = self.container_root / "hexapp/ai-bsocr-serving-rs/conf"
+        own.mkdir(parents=True)
+        result = self.apply_raw(str(self.config), "bsocr_3", "ai-bsocr-serving-rs", "2", "4",
+                                "--run-dir", str(self.run_dir), "--wait", "20", "--settle", "0")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        copied = json.loads((own / "server_config.json").read_text(encoding="utf-8"))
+        self.assertEqual((copied["workers"], copied["threads"]), (2, 4))
+        self.assertNotIn("改用后者", result.stdout)
+
+    def test_explicit_target_path_skips_the_probe(self):
+        listener = self.start_listener()
+        self.write_ports({"bsocr": listener.port})
+        result = self.apply_raw(str(self.config), "svc-c1", "bsocr", "2", "4",
+                                "--target-path", "/opt/app/conf/server_config.json",
+                                "--run-dir", str(self.run_dir), "--wait", "20", "--settle", "0")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        probes = [r for r in self.records()
+                  if r["argv"][:3] == ["exec", "svc-c1", "sh"]]
+        self.assertEqual(probes, [], "显式 --target-path 时不该再去探测")
+
+    def test_glob_service_name_derives_the_dir_from_the_resolved_key(self):
+        listener = self.start_listener()
+        self.write_ports({"fs": listener.port})
+        result = self.apply_raw(str(self.config), "svc-c1", "fs*", "2", "4",
+                                "--run-dir", str(self.run_dir), "--wait", "20", "--settle", "0")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        copied = json.loads(self.container_copy().read_text(encoding="utf-8"))
+        self.assertEqual((copied["workers"], copied["threads"]), (2, 4))
+        change = json.loads((self.run_dir / "config_change.json").read_text(encoding="utf-8"))
+        self.assertEqual(change["target_path"], "/hexapp/ai-fs-serving/conf/server_config.json")
+
+    def test_undeducible_service_name_asks_for_target_path(self):
+        # 名字里只有通配符、ports.json 也查不到：明确要 --target-path，不猜路径
+        self.write_ports({"bsocr": closed_port()})
+        result = self.apply_raw(str(self.config), "svc-c1", "zz*", "2", "4",
+                                "--port", "1234", "--wait", "0", "--run-dir", str(self.run_dir))
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("--target-path", result.stdout)
+        self.assertEqual(self.records(), [], "推导失败时不应碰 docker")
 
     def test_argument_validation_rejects_bad_input_before_touching_docker(self):
         cases = {

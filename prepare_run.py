@@ -16,6 +16,7 @@ This tool no longer talks to PerfMon (the GPU plan has no PerfMon listener), so
 """
 import argparse
 import base64
+from fnmatch import fnmatchcase
 import json
 from pathlib import Path
 import re
@@ -352,8 +353,122 @@ def load_ports_config(path):
     return ports
 
 
+# --- --service 的宽容解析 ---------------------------------------------------
+# ports.json 的 key 是精确服务名（fs / bsocr / ...），但调用方手里常常是镜像名
+# 或完整镜像地址：ai-fs-serving-rs、ai-valuation-extract-serving、
+# repo.hexops.cn/ai-app-docker/ai-fs-serving-rs:3.0.0。这里把这类名字统一归一
+# 成服务名，并支持 fnmatch 风格的 glob（fs*）。规则对任何服务一视同仁，没有
+# 按某个服务写死的映射。
+GLOB_CHARS = "*?["
+# ai-<服务名>-serving，后面允许接任意后缀（-rs / .v2 / _gpu / -1.0.7 之类）。
+IMAGE_SERVICE_PATTERN = re.compile(r"^ai-(.+?)-serving(?:$|[-_.].*$)")
+
+
+def _service_token(raw):
+    """剥掉 registry/路径、tag、digest：.../ai-fs-serving-rs:3.0.0 → ai-fs-serving-rs。"""
+    token = (raw or "").strip().rsplit("/", 1)[-1]
+    token = token.split("@", 1)[0]
+    return token.split(":", 1)[0]
+
+
+def _service_tiers(raw):
+    """把调用方给的名字按优先级分成三层：精确名 / 归一化 / 分词兜底。"""
+    token = _service_token(raw)
+    exact = []
+    for value in ((raw or "").strip(), token):
+        if value and value not in exact:
+            exact.append(value)
+    match = IMAGE_SERVICE_PATTERN.match(token)
+    normalized = [match.group(1)] if match else []
+    # 多段名（ai-valuation-extract-serving）里只要有一段正好是服务名就能认出来，
+    # 仍然与服务无关；歧义由 resolve_service_name 拒绝，不会猜。
+    parts = []
+    for part in re.split(r"[-_.]+", token):
+        if part and part not in exact and part not in normalized and part not in parts:
+            parts.append(part)
+    return exact, normalized, parts
+
+
+def service_name_candidates(raw):
+    """按优先级展开成候选服务名列表（精确名 → 归一化 → 分词兜底，去重）。
+
+    例如 ``ai-fs-serving-rs`` → ``['ai-fs-serving-rs', 'fs', 'ai', 'serving',
+    'rs']``：前两个是前两层，其余是分词兜底。
+    """
+    exact, normalized, parts = _service_tiers(raw)
+    return exact + normalized + parts
+
+
+def resolve_service_name(raw, config):
+    """把 --service 的原始值解析成 ports.json 的 key。
+
+    严格按优先级短路：**精确名 > ai-<x>-serving 归一化 > 分段兜底**，前一层命中
+    就返回，不和后面的层抢（否则 `ai-fs-serving` 这种字面 key、或将来 ports.json
+    里出现 `ai`/`serving` 这类词元，都会把镜像名误判成歧义）。只有同一层出现多个
+    候选才算歧义；带通配符时整条走 fnmatch，命中多个才算歧义。
+    """
+    available = ", ".join(sorted(config))
+    if not config:
+        raise ValueError("ports.json 里没有服务名配置（文件是空的？）")
+    exact, normalized, parts = _service_tiers(raw)
+    # 通配只作用在「原值 / 镜像名 / 归一化服务名」上，分词结果不参与：否则
+    # `ai-fs*-serving` 切出来的 `ai`、`serving` 会去撞同名 key。
+    patterns = exact + normalized
+    if any(ch in pattern for pattern in patterns for ch in GLOB_CHARS):
+        matched = [key for key in sorted(config)
+                   if any(fnmatchcase(key, pattern) for pattern in patterns)]
+        if not matched:
+            raise ValueError("ports.json 里没有服务名 '{}' 的端口配置（可用: {}）".format(
+                raw, available))
+        if len(matched) > 1:
+            raise ValueError("服务名 '{}' 有歧义，匹配到多个配置: {}；请写得更精确".format(
+                raw, ", ".join(matched)))
+        return matched[0]
+    for candidate in exact:
+        if candidate in config:
+            return candidate
+    for candidate in normalized:
+        if candidate in config:
+            return candidate
+    hits = [part for part in parts if part in config]
+    if not hits:
+        raise ValueError("ports.json 里没有服务名 '{}' 的端口配置（可用: {}）".format(
+            raw, available))
+    if len(hits) > 1:
+        raise ValueError("服务名 '{}' 有歧义，匹配到多个配置: {}；请写得更精确".format(
+            raw, ", ".join(hits)))
+    return hits[0]
+
+
+def container_service_dir(raw, resolved=None):
+    """容器内 ``/hexapp/<目录>`` 的目录名。
+
+    镜像名本身就是容器里的目录（ai-fs-serving-rs），所以带 ai-<x>-serving 前缀
+    的原始值直接当目录名；普通服务名按 ai-<服务名>-serving 约定补全。glob 不能
+    当目录名（可用 resolved 换成解析后的服务名），仍不行就要求显式路径。
+    """
+    token = _service_token(raw)
+    if IMAGE_SERVICE_PATTERN.match(token) and not any(ch in token for ch in GLOB_CHARS):
+        return token
+    if "-serving" in token or token.startswith("ai-"):
+        raise ValueError("无法从服务名 '{}' 推导容器内目录（不像 ai-<服务名>-serving），"
+                         "请用 --config-target-path 指定".format(raw))
+    name = resolved or token
+    # 目录必须是单段：不允许通配符（拼不出真目录）、斜杠或 "."/".."（路径穿越）。
+    if (not name or "/" in name or name in (".", "..")
+            or any(ch in name for ch in GLOB_CHARS)):
+        raise ValueError("无法从服务名 '{}' 推导容器内目录，请用 --config-target-path 指定"
+                         .format(raw))
+    return "ai-{}-serving".format(name)
+
+
+def default_target_path(raw, resolved=None):
+    """容器内 server_config.json 的默认路径（--config-target-path 未给出时用）。"""
+    return "/hexapp/{}/conf/server_config.json".format(container_service_dir(raw, resolved))
+
+
 def resolve_port(container, port, config, service=None):
-    """--port > ports[服务名]; 没给服务名就不改端口，查不到则报错。
+    """--port > ports[服务名]；服务名可以是 key、glob 或镜像名。
 
     The runner makes ``--service`` mandatory, so this only returns None for
     direct library callers that do not care about the port at all.
@@ -362,9 +477,11 @@ def resolve_port(container, port, config, service=None):
         return _valid_port(port), "--port"
     if not service:
         return None, "未配置"
-    if service not in config:
-        raise ValueError("ports.json 里没有服务名 '{}' 的端口配置".format(service))
-    return config[service], "ports.json " + service
+    name = resolve_service_name(service, config)
+    source = "ports.json " + name
+    if name != service:
+        source += "（--service {} 归一化）".format(service)
+    return config[name], source
 
 
 def apply_port(root, port):
@@ -421,8 +538,8 @@ def prepare(template, run_dir, container, threads, duration, monitor_mode='direc
 
     _absolutize_paths(root, template)
 
-    # 服务端口：--port 临时覆盖；否则用 --service 给的服务名查 ports.json；
-    # 没给 --service 时按 ai-<服务名>-serving 的容器命名约定取服务名。
+    # 服务端口：--port 临时覆盖；否则用 --service 查 ports.json（精确名、glob
+    # fs*、或镜像名 ai-fs-serving-rs 归一化后的服务名都认）。
     port_value, port_source = resolve_port(
         container, port, load_ports_config(ports_config or (BASE_DIR / PORTS_CONFIG)),
         service=service)
@@ -456,7 +573,8 @@ def main():
     parser.add_argument("--port", type=port_number, default=None,
                         help="覆盖 JMX 中的服务端口（1-65535），用于端口映射与默认端口不一致时")
     parser.add_argument("--service", default=None,
-                        help="服务名（ports.json services 的 key）；不传则按 ai-<服务名>-serving 推导")
+                        help="服务名：ports.json 的 key，也接受 glob（fs*）或镜像名"
+                             "（ai-fs-serving-rs → fs）")
     parser.add_argument("--ports-config", default=None,
                         help="端口配置文件，默认脚本同目录下的 ports.json")
     args = parser.parse_args()

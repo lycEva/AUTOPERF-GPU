@@ -142,6 +142,10 @@ gputest run ./yc.jmx ./result svc-a 3 600 --service svc-a --warmup 120
 
 # 4) A 调用 B：压测 A，同时把 A、B 画进同一批图
 gputest run ./yc.jmx ./result svc-a 10 900 --service svc-a --monitor-containers svc-a,svc-b
+
+# 5) 手里只有镜像名也能用：容器 fs_3.0.0 跑的是 ai-fs-serving-rs，配置目录也自动跟着走
+gputest run ./yc.jmx ./result fs_3.0.0 10 900 --service ai-fs-serving-rs \
+  --server-config ./server_config.json --config-workers 2 --config-threads 4
 ```
 
 ```bash
@@ -151,12 +155,27 @@ gputest run <jmx路径> <结果目录> <容器名> <JMeter线程数> <正式测�
 
 - 没装 CLI 时把 `gputest run` 换成 `bash run_test.sh` 即可，参数一字不差。
 - 前 5 个是位置参数；第 4 个是 **JMeter 线程数**，与服务配置的 workers/threads 无关，不会互相推导。
-- **`--service` 必传**：服务名决定 JMX 端口（见 [ports.json](ports.json)，扁平映射、无默认端口）。查不到就报错退出，不回落。
+- **`--service` 必传**：服务名决定 JMX 端口（见 [ports.json](ports.json)，扁平映射、无默认端口）。查不到就报错退出，不回落；除精确 key 外还认 **glob** 和 **镜像名**，规则见下表。
 - 原始 JMX 不改写：先在运行目录生成副本 `plan.jmx`，端口改写、预热改造、PID 映射都只作用于副本。
+
+`--service` 认三类写法（精确名 / glob / 镜像名），全部走同一套通用规则（没有按某个服务写死）：
+
+| 写法 | 解析成 | 容器内配置目录 |
+| --- | --- | --- |
+| `fs` | `fs`（精确 key） | `/hexapp/ai-fs-serving/conf/server_config.json` |
+| `fs*` / `tab*` | 唯一命中的 key；0 或多命中直接报错 | 用解析后的 key 拼：`/hexapp/ai-<key>-serving/…` |
+| `ai-fs-serving-rs` | `fs`（`ai-<服务名>-serving[-后缀]` 归一） | `/hexapp/ai-fs-serving-rs/conf/server_config.json` |
+| `repo.hexops.cn/…/ai-fs-serving-rs:3.0.0` | `fs`（先剥 registry / tag） | `/hexapp/ai-fs-serving-rs/conf/server_config.json` |
+
+- 容器名仍是**精确的 docker 容器名**（如 `fs_3.0.0`）；镜像名只用来推服务名和配置目录，不会去查容器。
+- 名字里出现 `-serving` 之外的段按分隔符兜底：`ai-valuation-extract-serving` → `valuation-extract`，该 key 在 `ports.json` 里不存在时照样报错。
+- 有歧义时（glob 命中多个、或分词层里有两个 key）一律拒绝，不猜端口；精确名与归一化层都命中时按精确名 > 归一化 > 分词兜底短路。
+- **推导出的目录会先向容器探测**：`docker exec … test -d` 说不存在时，自动回落到 `/hexapp/ai-<服务名>-serving`（例如 `--service ai-bsocr-serving-rs` 但容器里是 `ai-bsocr-serving`），两个都不存在则告警后仍按推导写入。显式 `--target-path` 时不做任何探测。
+- **容器内目录仍然只是约定**，不是保证：真机上也有 WorkingDir 不是 `/hexapp/<镜像名>` 的镜像（如 `ai-valuation-extract-serving` 的配置在 `/opt/app/config`）。推导结果和现场不一致时，用 `--config-target-path` 显式指定，别指望归一化帮你猜对。
 
 | 选项 | 说明 |
 | --- | --- |
-| `--service` | **必传**，服务名（`ports.json` 的 key） |
+| `--service` | **必传**，服务名（`ports.json` 的 key）；也接受 glob `fs*`、镜像名 `ai-fs-serving-rs`、完整镜像地址 |
 | `--port <端口>` | 1–65535 的整数端口号，优先级最高（只改运行副本） |
 | `--ports-config <文件>` | 换一份端口配置文件（本地路径） |
 | `--warmup <整数秒>` | 预热时长，非负整数，默认 0 |
@@ -165,7 +184,7 @@ gputest run <jmx路径> <结果目录> <容器名> <JMeter线程数> <正式测�
 | `--monitor-timeout <秒>` | 单轮采样 deadline，正数、可带小数，默认 2 |
 | `--server-config <文件>` | 本地 `server_config.json` 路径，给了就先进配置阶段 |
 | `--config-workers <整数>` / `--config-threads <整数>` | 写入服务配置的 workers / threads，非负整数 |
-| `--config-target-path <容器内绝对路径>` | 目标路径，默认 `/hexapp/ai-<服务名>-serving/conf/server_config.json` |
+| `--config-target-path <容器内绝对路径>` | 目标路径，默认按服务名推导：镜像名用其自身作目录（`ai-fs-serving-rs` → `/hexapp/ai-fs-serving-rs/conf/server_config.json`），其余按 `/hexapp/ai-<服务名>-serving/conf/server_config.json` |
 | `--config-wait <整数秒>` | 重启后等端口就绪的上限，默认 30；`0` 表示不等 |
 | `--config-settle <整数秒>` | 就绪后再稳定几秒，默认 5 |
 
@@ -184,7 +203,7 @@ gputest run <jmx路径> <结果目录> <容器名> <JMeter线程数> <正式测�
 | 3 | 再稳定 `--config-settle` 秒 | — |
 | 4 | 生成 `plan.jmx`、启动监控与 JMeter | 与原流程一致 |
 
-- 端口口径与 JMX 一致：`--port` 最高优先级，否则查 `ports.json[--service]`；容器内目标目录不存在会自动创建。
+- 端口口径与 JMX 一致：`--port` 最高优先级，否则查 `ports.json[--service]`（`--service` 可以是 key / glob / 镜像名）；容器内目标目录不存在会自动创建。
 - 服务起得慢就加大 `--config-wait`（如 180）。只想改配置、不压测时：
 
 ```bash

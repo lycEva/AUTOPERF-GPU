@@ -44,6 +44,11 @@ This script will:
   2. Copy it into the container and restart the container (update_server_config.sh)
   3. Wait until 127.0.0.1:<service port> accepts TCP connections (up to --wait seconds)
      then optionally settle for --settle seconds
+
+service_name accepts a ports.json key (fs), a glob (fs*) or an image name
+(ai-fs-serving-rs -> fs). Without --target-path the in-container path is derived
+from it: an ai-<x>-serving[-suffix] image name is its own /hexapp/<dir>, anything
+else uses /hexapp/ai-<service>-serving/conf/server_config.json.
 EOF
 }
 
@@ -127,6 +132,96 @@ if [[ -z "$PYTHON_BIN" ]]; then
   exit 1
 fi
 
+# 端口先解析：服务名查不到就立刻失败，绝不在容器已经被 cp/restart 之后才报错。
+# 口径与 JMX 改写一致：--port > ports.json[服务名]（服务名可写 glob 或镜像名）。
+resolved_port=$("$PYTHON_BIN" - "$BASE_DIR" "$service_name" "${port:-}" \
+  "${ports_config:-$BASE_DIR/ports.json}" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+try:
+    from prepare_run import load_ports_config, resolve_port
+except ImportError:
+    sys.exit("无法导入 prepare_run.py，不能解析服务端口")
+service, port, config = sys.argv[2], sys.argv[3] or None, sys.argv[4]
+try:
+    value, source = resolve_port(None, int(port) if port else None,
+                                 load_ports_config(config), service)
+except ValueError as exc:
+    sys.exit(str(exc))
+if value is None:
+    sys.exit("没有可用的服务端口")
+print("%s\t%s" % (value, source))
+PY
+) || { echo "❌ 解析服务端口失败，未改配置、未重启容器" >&2; exit 1; }
+resolved_source=${resolved_port#*$'\t'}
+resolved_port=${resolved_port%%$'\t'*}
+echo "🔌 服务端口: ${resolved_port}（${resolved_source}）"
+# 容器内目标路径：显式 --target-path 优先；否则按服务名推导，规则与服务名解析
+# 一致（ai-<x>-serving[-后缀] 是镜像名，容器内目录就是它自己，例如
+# ai-fs-serving-rs → /hexapp/ai-fs-serving-rs；其余按 ai-<服务名>-serving 约定）。
+# glob 不能当目录名，先用 ports.json 解析出真实服务名再拼。
+if [[ -z "$target_path" ]]; then
+  # 输出三段（TAB 分隔）：推导路径 / 约定路径（ai-<服务名>-serving）/ 解析出的服务名
+  derived=$("$PYTHON_BIN" - "$BASE_DIR" "$service_name" "${ports_config:-$BASE_DIR/ports.json}" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+try:
+    from prepare_run import default_target_path, load_ports_config, resolve_service_name
+except ImportError:
+    sys.exit("无法导入 prepare_run.py，不能推导容器内目标路径")
+raw, config_path = sys.argv[2], sys.argv[3]
+key = ""
+try:
+    key = resolve_service_name(raw, load_ports_config(config_path))
+except ValueError:
+    pass
+try:
+    path = default_target_path(raw, key or None)
+except ValueError:
+    # 名字不足以推导目录（glob / 不像镜像名）：交给下面的提示
+    sys.exit("无法从服务名 '{}' 推导容器内目录".format(raw))
+alt = default_target_path(key) if key else ""
+print("%s\t%s\t%s" % (path, alt, key))
+PY
+  ) || { echo "❌ 推导容器内目标路径失败，请用 --target-path 指定" >&2; exit 1; }
+  IFS=$'\t' read -r target_path alt_path resolved_key <<<"$derived" || true
+  if [[ "$target_path" != /* || "$target_path" == *:* ]]; then
+    echo "❌ 推导出的目标路径不合法: $target_path（请用 --target-path 指定）" >&2
+    exit 1
+  fi
+
+  # 目录只是约定：真机上 -rs / 无后缀两种目录都存在（ai-fs-serving-rs 是前者，
+  # ai-bsocr-serving 是后者）。先问容器哪个真的存在，宁可多探一次也不要写错地方。
+  probe_dir() {
+    docker exec "$container_name" sh -c 'test -d "$1" && echo yes || echo no' _ "$1" 2>/dev/null || true
+  }
+  target_dir=${target_path%/conf/server_config.json}
+  probe=$(probe_dir "$target_dir")
+  case "$probe" in
+    yes) : ;;
+    no)
+      if [[ -n "$alt_path" && "$alt_path" != "$target_path" ]]; then
+        alt_dir=${alt_path%/conf/server_config.json}
+        alt_probe=$(probe_dir "$alt_dir")
+        if [[ "$alt_probe" == "yes" ]]; then
+          echo "⚠️ 容器里没有 $target_dir，但存在 $alt_dir —— 改用后者" >&2
+          target_path=$alt_path
+        else
+          echo "⚠️ 容器里 $target_dir 不存在，$alt_dir 也不存在；仍按推导写入。" >&2
+          echo "   若该服务的配置目录不是这个约定，请用 --target-path 显式指定。" >&2
+        fi
+      else
+        echo "⚠️ 容器里 $target_dir 不存在，仍按推导写入；目录会自动创建。" >&2
+        echo "   若该服务的配置目录不是这个约定，请用 --target-path 显式指定。" >&2
+      fi
+      ;;
+    *)
+      echo "ℹ️ 无法在容器内验证 $target_dir（docker exec 不可用或镜像无 sh），按推导写入。" >&2
+      ;;
+  esac
+  echo "📁 容器内目标路径: $target_path"
+fi
+
 echo "⚙️ 改配置: workers=${workers} threads=${threads}（${config_path} → ${container_name} / ${service_name}）"
 CONFIG_ARGS=("$config_path" "$container_name" "$service_name" "$workers" "$threads")
 if [[ -n "$target_path" ]]; then CONFIG_ARGS+=(--target-path "$target_path"); fi
@@ -138,27 +233,7 @@ fi
 ready_state="skipped"
 ready_port=""
 if [[ "$wait_s" -gt 0 ]]; then
-  # 端口口径与 JMX 改写一致：--port > ports.json[服务名]
-  ready_port=$("$PYTHON_BIN" - "$BASE_DIR" "$service_name" "${port:-}" \
-    "${ports_config:-$BASE_DIR/ports.json}" <<'PY'
-import sys
-sys.path.insert(0, sys.argv[1])
-try:
-    from prepare_run import load_ports_config, resolve_port
-except ImportError:
-    sys.exit("无法导入 prepare_run.py，不能解析服务端口")
-service, port, config = sys.argv[2], sys.argv[3] or None, sys.argv[4]
-try:
-    value, _source = resolve_port(None, int(port) if port else None,
-                                  load_ports_config(config), service)
-except ValueError as exc:
-    sys.exit(str(exc))
-if value is None:
-    sys.exit("没有可用的服务端口")
-print(value)
-PY
-  ) || { echo "❌ 解析服务端口失败，未改配置后的等待" >&2; exit 1; }
-
+  ready_port=$resolved_port
   echo "⏳ 等待服务就绪：${container_name} 的 127.0.0.1:${ready_port}，最多 ${wait_s}s ..."
   if "$PYTHON_BIN" - "$ready_port" "$wait_s" <<'PY'
 import socket
@@ -220,7 +295,7 @@ payload = {
     "service": service,
     "workers": int(workers),
     "threads": int(threads),
-    "target_path": target or "/hexapp/ai-{}-serving/conf/server_config.json".format(service),
+    "target_path": target,
     "readiness_port": int(port) if port else None,
     "readiness_wait_s": int(wait),
     "readiness_settle_s": int(settle),
