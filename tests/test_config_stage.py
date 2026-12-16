@@ -34,31 +34,71 @@ def event(stage, **extra):
     payload = dict(command=name, argv=args, stage=stage, pid=os.getpid())
     payload.update(extra)
     with events.open("a", encoding="utf-8") as stream:
-        stream.write(json.dumps(payload) + "\\n")
+        print(json.dumps(payload), file=stream)
+
+def configs():
+    base = root / "hexapp"
+    if not base.is_dir():
+        return []
+    return sorted("/hexapp/" + str(path.relative_to(base))
+                  for path in base.glob("*/conf/server_config.json"))
 
 event("start")
 mode = os.environ.get("MOCK_DOCKER_MODE", "ok")
-if args[:1] == ["exec"]:
+if args[:1] == ["inspect"]:
+    if len(args) != 4 or args[2] != "--format":
+        sys.exit("unexpected docker inspect: " + " ".join(args))
+    print(os.environ.get("MOCK_IMAGE")
+          or "repo.example.com/ai-" + args[1] + "-serving:test")
+elif args[:1] == ["exec"]:
     if args[2:4] == ["mkdir", "-p"] and len(args) == 5:
         (root / args[4].strip("/")).mkdir(parents=True, exist_ok=True)
-    elif args[2:4] == ["sh", "-c"] and len(args) == 7:
-        # 目录探测：docker exec <c> sh -c 'test -d "$1" ...' _ <dir>
-        probe = root / args[6].strip("/")
-        print("yes" if probe.is_dir() else "no")
+    elif args[2:4] == ["sh", "-c"]:
+        script = args[4]
+        extra = args[6:]
+        if "test -d" in script:
+            print("yes" if (root / extra[0].strip("/")).is_dir() else "no")
+        elif "readlink" in script:
+            cwd = os.environ.get("MOCK_PROC_CWD", "")
+            if not cwd:
+                sys.exit(1)
+            print(cwd)
+        elif "ls -d" in script:
+            found = configs()
+            for line in found:
+                print(line)
+            if not found:
+                sys.exit(1)
+        else:
+            sys.exit("unexpected docker exec: " + " ".join(args))
     else:
         sys.exit("unexpected docker exec: " + " ".join(args))
 elif args[:1] == ["cp"]:
     if len(args) != 3:
         sys.exit("unexpected docker cp: " + " ".join(args))
     source, dest = args[1], args[2]
-    container, _, remote = dest.partition(":")
-    if not container:
-        sys.exit("docker cp destination must be CONTAINER:PATH")
-    if mode == "fail_cp":
-        sys.exit(6)
-    target = root / remote.strip("/")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(source, target)
+    if ":" in dest:
+        container, _, remote = dest.partition(":")
+        if not container:
+            sys.exit("docker cp destination must be CONTAINER:PATH")
+        if mode == "fail_cp":
+            sys.exit(6)
+        target = root / remote.strip("/")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        data = pathlib.Path(source).read_bytes()
+        if mode == "corrupt_cp":
+            data = data[:-3]
+        target.write_bytes(data)
+        event("copy-in", remote=remote)
+    elif ":" in source:
+        container, _, remote = source.partition(":")
+        target = root / remote.strip("/")
+        if mode == "fail_readback" or not target.is_file():
+            sys.exit(7)
+        pathlib.Path(dest).write_bytes(target.read_bytes())
+        event("copy-out", remote=remote)
+    else:
+        sys.exit("docker cp needs one CONTAINER:PATH side: " + " ".join(args))
 elif args[:1] == ["restart"]:
     if len(args) != 2:
         sys.exit("unexpected docker restart: " + " ".join(args))
@@ -116,7 +156,7 @@ class ApplyServerConfigTests(unittest.TestCase):
         self.project = self.base / "project"
         self.project.mkdir()
         for name in ("run_test.sh", "apply_server_config.sh", "update_server_config.sh",
-                     "prepare_run.py", "ports.json"):
+                     "container_config_path.sh", "prepare_run.py", "ports.json"):
             source = ROOT / name
             self.assertTrue(source.is_file(), name + " is missing")
             shutil.copy2(source, self.project / name)
@@ -138,7 +178,8 @@ class ApplyServerConfigTests(unittest.TestCase):
                         MOCK_EVENTS=str(self.events),
                         PYTHONDONTWRITEBYTECODE="1",
                         CONFIG_WAIT="30", CONFIG_SETTLE="5")
-        for key in ("MOCK_DOCKER_MODE", "TARGET_PATH", "PORT", "PORTS_CONFIG"):
+        for key in ("MOCK_DOCKER_MODE", "MOCK_IMAGE", "MOCK_PROC_CWD",
+                    "TARGET_PATH", "PORT", "PORTS_CONFIG"):
             self.env.pop(key, None)
 
     # ---------------------------------------------------------------- helpers
@@ -184,6 +225,19 @@ class ApplyServerConfigTests(unittest.TestCase):
 
     def container_copy(self, remote="/hexapp/ai-fs-serving/conf/server_config.json"):
         return self.container_root / remote.strip("/")
+
+    def make_container_config(self, dir_name, workers=1, threads=2):
+        """在 mock 容器里放一份“服务正在读的”配置。"""
+        conf = self.container_root / "hexapp" / dir_name / "conf"
+        conf.mkdir(parents=True, exist_ok=True)
+        path = conf / "server_config.json"
+        path.write_text(json.dumps({"workers": workers, "threads": threads}),
+                        encoding="utf-8")
+        return path
+
+    def apply_fs(self, *args, container="fs-rs", **kwargs):
+        """现场那个调用：--service 是短名 fs，容器目录却是镜像名。"""
+        return self.apply_raw(str(self.config), container, "fs", "2", "4", *args, **kwargs)
 
     # ------------------------------------------------------------------ tests
     def test_success_edits_copies_restarts_waits_and_archives(self):
@@ -402,6 +456,87 @@ class ApplyServerConfigTests(unittest.TestCase):
         result = self.apply("--wait", "0")
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn("不存在", result.stdout)
+
+    # ------------------------------------- 现场问题：短服务名 vs 镜像名目录
+    def test_container_image_dir_wins_over_the_serving_convention(self):
+        # 现场：容器 fs-rs 跑 ai-fs-serving-rs，调用方只给 --service fs。
+        # 以前按约定写 /hexapp/ai-fs-serving（新建的空目录），服务读的还是旧配置，
+        # 参数完全没生效却没有任何报错。
+        listener = self.start_listener()
+        self.write_ports({"fs": listener.port})
+        real = self.make_container_config("ai-fs-serving-rs")
+        result = self.apply_fs("--run-dir", str(self.run_dir), "--wait", "20", "--settle", "0",
+                               env={"MOCK_IMAGE":
+                                    "repo.hexops.cn/ai-app-docker/ai-fs-serving-rs:3.0.0-cu124"})
+        self.assertEqual(result.returncode, 0, result.stdout)
+        copied = json.loads(real.read_text(encoding="utf-8"))
+        self.assertEqual((copied["workers"], copied["threads"]), (2, 4))
+        self.assertFalse(self.container_copy().exists(),
+                         "不应按约定新建 ai-fs-serving，那个目录没人读")
+        change = json.loads((self.run_dir / "config_change.json").read_text(encoding="utf-8"))
+        self.assertEqual(change["target_path"],
+                         "/hexapp/ai-fs-serving-rs/conf/server_config.json")
+        self.assertIn("容器镜像名", result.stdout)
+
+    def test_stray_convention_dir_does_not_steal_the_config(self):
+        # 上一次错误运行留下的 /hexapp/ai-fs-serving 还在：不能再被它抢走
+        listener = self.start_listener()
+        self.write_ports({"fs": listener.port})
+        real = self.make_container_config("ai-fs-serving-rs")
+        stray = self.make_container_config("ai-fs-serving", workers=9, threads=9)
+        result = self.apply_fs(env={"MOCK_IMAGE": "ai-fs-serving-rs:3.0.0"})
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(json.loads(real.read_text(encoding="utf-8"))["workers"], 2)
+        self.assertEqual(json.loads(stray.read_text(encoding="utf-8"))["workers"], 9,
+                         "错误的目录必须原样不动")
+
+    def test_proc_cwd_resolves_a_generic_base_image(self):
+        # 基础镜像（不是 ai-<x>-serving）时用容器主进程的工作目录兜底
+        listener = self.start_listener()
+        self.write_ports({"fs": listener.port})
+        real = self.make_container_config("ai-fs-serving-rs")
+        result = self.apply_fs(env={
+            "MOCK_IMAGE": "repo.hexops.cn/ai-runtime-docker/xdp-ubuntu2204-base:1.0.0",
+            "MOCK_PROC_CWD": "/hexapp/ai-fs-serving-rs"})
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(json.loads(real.read_text(encoding="utf-8"))["threads"], 4)
+        self.assertIn("主进程工作目录", result.stdout)
+
+    def test_ambiguous_config_dirs_fail_before_copy(self):
+        # 两个目录都对得上 fs、又没有更可信的线索：宁可失败，也不猜
+        self.write_ports({"fs": self.start_listener().port})
+        # 推导出的 ai-fs-serving 不存在，但有两个 -rs 变体，谁都不敢替服务选
+        self.make_container_config("ai-fs-serving-rs")
+        self.make_container_config("ai-fs-serving-rs2")
+        result = self.apply_fs(env={
+            "MOCK_IMAGE": "repo.hexops.cn/ai-runtime-docker/xdp-ubuntu2204-base:1.0.0"})
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("多个目录", result.stdout)
+        self.assertNotIn(("cp", "end"), self.docker_stages())
+        self.assertNotIn(("restart", "end"), self.docker_stages())
+        self.assertEqual(json.loads(self.config.read_text(encoding="utf-8"))["workers"], 1,
+                         "拿不准的时候本地配置也不该被改")
+
+    def test_copy_that_does_not_match_fails_before_restart(self):
+        # docker cp 报成功但写进去的内容不对：最后一步回读校验必须拦住，不能重启
+        self.write_ports({"fs": self.start_listener().port})
+        self.make_container_config("ai-fs-serving-rs")
+        result = self.apply_fs(env={"MOCK_IMAGE": "ai-fs-serving-rs:3.0.0",
+                                    "MOCK_DOCKER_MODE": "corrupt_cp"})
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("回读校验失败", result.stdout)
+        self.assertNotIn(("restart", "end"), self.docker_stages())
+
+    def test_unreadable_readback_only_warns(self):
+        # 镜像里没有回读手段不是错误：告警后照常重启
+        listener = self.start_listener()
+        self.write_ports({"fs": listener.port})
+        self.make_container_config("ai-fs-serving-rs")
+        result = self.apply_fs(env={"MOCK_IMAGE": "ai-fs-serving-rs:3.0.0",
+                                    "MOCK_DOCKER_MODE": "fail_readback"})
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("跳过一致性校验", result.stdout)
+        self.assertIn(("restart", "end"), self.docker_stages())
 
     def test_usage_is_printed_when_arguments_are_missing(self):
         result = subprocess.run(["bash", str(self.project / "apply_server_config.sh"),

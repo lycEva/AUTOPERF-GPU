@@ -2,14 +2,21 @@
 """Bounded, non-overlapping resource sampling for NVIDIA GPUs (nvidia-smi).
 
 One CSV row per container per sample with the four metrics CPU / VRAM / VRAM
-utilization / memory. Several containers can be monitored in one run: the GPU
+utilization / memory (PSS). Several containers can be monitored in one run: the GPU
 probes are shared, so every container's numbers come from the same instant.
 Statistics are gathered from two different process sets:
 
   * CPU          -> the container's main process tree (init + all descendants),
                     so masters, entrypoints and sidecars that burn CPU count.
-  * VRAM, VRAM %, memory -> only the container processes that actually hold
-                    GPU memory (`docker top` PID ∩ nvidia-smi PID).
+  * VRAM, VRAM % -> only the container processes that actually hold GPU memory
+                    (`docker top` PID ∩ nvidia-smi PID).
+  * memory       -> PSS (Proportional Set Size) of the same main process tree:
+                    shared pages are divided fairly across their users instead of
+                    counting in full for every process. Read from
+                    /proc/<pid>/smaps_rollup when the kernel has it, otherwise
+                    /proc/<pid>/smaps. If the host user cannot read another UID's
+                    smaps, a privileged `docker exec` scan inside the container
+                    reads the same PSS values.
 
 GPU environment differences (ROCm -> NVIDIA):
   * process list:  rocm-smi --showpids
@@ -41,6 +48,48 @@ FIELDS = ('timestamp', 'elapsed_s', 'container', 'cpu_pct', 'vram_mib',
 # nvidia-smi, unlike rocm-smi, answers a query with no rows using this wording.
 NO_PROCESSES = re.compile(r'no\s+running\s+(?:compute\s+)?processes', re.I)
 GPU_UUID = re.compile(r'^GPU-[0-9A-Za-z-]+$')
+
+# Fallback for a non-root host user that cannot read another UID's smaps:
+# scan only the PIDs whose starttime matches a host PID of the service tree. The
+# container's /proc may use its own PID namespace, but starttime is unchanged.
+PSS_SCAN_SCRIPT = r'''set -eu
+want=" $1 "
+pids=$(awk -v want="$want" '{line=$0; sub(/^.*\) /,"",line); split(line,a," "); if (index(want," " a[20] " ")>0) print FILENAME}' /proc/[0-9]*/stat | sed 's#^/proc/##; s#/stat$##')
+total=0
+count=0
+for p in $pids; do
+  [ -r "/proc/$p/smaps" ] || { echo "PSS unavailable: /proc/$p/smaps" >&2; exit 3; }
+  v=$(awk '/^Pss:/{s+=$2} END{print s+0}' "/proc/$p/smaps") || exit 3
+  total=$((total + v))
+  count=$((count + 1))
+done
+printf '%s %s\n' "$count" "$total"
+'''
+
+
+def parse_pss(text):
+    """Sum every `Pss:` line of one smaps / smaps_rollup file, in KiB."""
+    total = None
+    for line in text.splitlines():
+        if line.startswith('Pss:'):
+            parts = line.split()
+            if len(parts) < 2 or not parts[1].isdigit():
+                raise ValueError('unrecognized Pss line: ' + line[:120])
+            value = int(parts[1])
+            total = value if total is None else total + value
+    if total is None:
+        raise ValueError('smaps has no Pss line')
+    return total
+
+
+def read_pss_kib(proc_root, pid):
+    """PSS of one host PID in KiB; smaps_rollup first, old kernels fall back."""
+    folder = Path(proc_root) / str(pid)
+    try:
+        text = (folder / 'smaps_rollup').read_text()
+    except (FileNotFoundError, PermissionError):
+        text = (folder / 'smaps').read_text()
+    return parse_pss(text)
 
 
 class Stopped(Exception):
@@ -79,19 +128,33 @@ def kill_group(proc):
             proc.wait(timeout=1)
         except subprocess.TimeoutExpired:
             pass
+    except (ValueError, OSError):
+        # A caller that closed stdin itself (the PSS scan) cannot use
+        # communicate(), but still needs the killed process reaped.
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream and not stream.closed:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        try:
+            proc.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            pass
 
 
-def commands(containers, timeout, stop):
+def commands(containers, timeout, stop, deadline=None):
     """One docker top per container plus the two GPU probes, all in parallel.
 
     Container PIDs and the GPU process list must come from the same instant, so
     every command shares one deadline; a container that hangs fails the round
     instead of silently producing a per-container bias.
     """
-    deadline = time.monotonic() + timeout
+    if deadline is None:
+        deadline = time.monotonic() + timeout
     processes = []
     outputs = []
-    argvs = [['docker', 'top', name, '-eo', 'pid,ppid,rss'] for name in containers]
+    argvs = [['docker', 'top', name, '-eo', 'pid,ppid'] for name in containers]
     argvs.append(['nvidia-smi', '--query-compute-apps=pid,gpu_uuid,used_memory',
                   '--format=csv,noheader,nounits'])
     argvs.append(['nvidia-smi', 'pmon', '-c', '1', '-s', 'um'])
@@ -124,16 +187,58 @@ def commands(containers, timeout, stop):
             kill_group(proc)
 
 
+def container_pss_kib(container, start_times, timeout, stop):
+    """Sum PSS of container processes selected by their host starttime.
+
+    Used only when the host user cannot read the smaps files directly. The
+    container may use its own PID namespace, but starttime is the same in every
+    namespace, so matching by it avoids any PID translation.
+    """
+    if timeout <= 0:
+        raise TimeoutError('PSS scan exceeded sample deadline')
+    argv = ['docker', 'exec', '--privileged', '-i', container, 'sh', '-s', '--',
+            ' '.join(str(item) for item in start_times)]
+    proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True,
+                            start_new_session=True)
+    end = time.monotonic() + timeout
+    try:
+        proc.stdin.write(PSS_SCAN_SCRIPT)
+        proc.stdin.close()
+        while True:
+            if stop.is_set():
+                raise Stopped()
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError('PSS scan exceeded {:.3f}s'.format(timeout))
+            try:
+                proc.wait(timeout=min(0.1, remaining))
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        out = proc.stdout.read()
+        err = proc.stderr.read()
+        if proc.returncode:
+            raise RuntimeError('docker exec exit {}: {}'.format(proc.returncode,
+                                                               err.strip()[:400]))
+        parts = out.split()
+        if len(parts) != 2 or not all(part.isdigit() for part in parts):
+            raise ValueError('unrecognized PSS scan output: ' + out.strip()[:120])
+        return int(parts[0]), int(parts[1])
+    finally:
+        kill_group(proc)
+
+
 def parse_top(text):
-    """docker top -eo pid,ppid,rss -> {pid: (ppid, rss_kib)}."""
+    """docker top -eo pid,ppid -> {pid: ppid}."""
     pids = {}
     lines = text.splitlines()
-    if not lines or not all(name in lines[0] for name in ('PID', 'PPID', 'RSS')):
-        raise ValueError('unrecognized docker top PID/PPID/RSS output')
+    if not lines or not all(name in lines[0] for name in ('PID', 'PPID')):
+        raise ValueError('unrecognized docker top PID/PPID output')
     for line in lines[1:]:
         parts = line.split()
-        if len(parts) >= 3 and all(part.isdigit() for part in parts[:3]):
-            pids[int(parts[0])] = (int(parts[1]), int(parts[2]))
+        if len(parts) >= 2 and all(part.isdigit() for part in parts[:2]):
+            pids[int(parts[0])] = int(parts[1])
         elif line.strip():
             raise ValueError('invalid docker top row: ' + line[:120])
     if not pids:
@@ -150,7 +255,7 @@ def process_tree(pids, anchors=()):
     processes and expanded upwards to their topmost listed ancestor, then back
     down over every descendant. Without any GPU holder, every root is used.
     """
-    parent = {pid: ppid for pid, (ppid, _) in pids.items()}
+    parent = dict(pids)
 
     def root_of(pid):
         seen = set()
@@ -268,9 +373,11 @@ class Sampler:
             nothing this round instead of blanking the whole container;
           * only a tree whose PIDs are ALL unreadable is a real fault (the
             `docker top` PID list and `PROC_ROOT` disagree), and that stays a
-            `partial`.
+            `partial`. Memory (PSS) follows the same churn rule.
         """
-        outputs = commands(self.containers, self.timeout, self.stop)
+        started = time.monotonic()
+        deadline = started + self.timeout
+        outputs = commands(self.containers, self.timeout, self.stop, deadline)
         count = len(self.containers)
         tops = [parse_top(text) for text in outputs[:count]]
         apps = parse_apps(outputs[count])
@@ -284,32 +391,37 @@ class Sampler:
                       # 显存利用率 = nvidia-smi pmon 的 sm%（进程计算利用率）累加,
                       # 不是 used/total 的显存占比。多卡多进程合计可超过 100%。
                       'vram_pct': sum(sm.get(pid, 0.0) for pid in matched),
-                      # 内存与 CPU 同口径：容器主进程树的 RSS 合计（共享页可能重复
-                      # 计入，不是 cgroup 内存）。
-                      'memory_gib': sum(top[p][1] for p in tree) / 1048576.0}
+                      # 内存与 CPU 同口径：容器主进程树的 PSS 合计（共享页按
+                      # 使用进程数分摊，不再像 RSS 那样每个进程全额重复计入）。
+                      'memory_gib': None}
             cpu = 0.0
             readable = 0
             measured = 0
             vanished = 0
             failures = []
-            # CPU is the whole service process tree, not only the GPU holders: a
-            # master/entrypoint/sidecar burns CPU too and must count in both cases.
+            pss_kib = 0
+            pss_readable = 0
+            pss_denied = False
+            pss_bad = False
+            start_times = []
+            # CPU and PSS cover the whole service process tree, not only the GPU
+            # holders: a master/entrypoint/sidecar consumes resources too.
             for pid in sorted(tree):
                 try:
                     # comm can contain spaces or parentheses. Fields after its final
                     # closing parenthesis start with state; utime/stime are 12/13.
                     stat = (self.proc_root / str(pid) / 'stat').read_text()
                     fields = stat[stat.rfind(')') + 2:].split()
-                    ticks, start = int(fields[11]) + int(fields[12]), fields[19]
+                    ticks, start = int(fields[11]) + int(fields[12]), int(fields[19])
                 except FileNotFoundError:
                     # Exited between `docker top` and this read: ordinary process
-                    # churn, not a monitoring failure. Counting it as one turned a
-                    # per-request worker pool into dozens of `partial` samples.
+                    # churn, not a monitoring failure.
                     vanished += 1
                     continue
                 except (OSError, ValueError, IndexError) as exc:
                     failures.append('{} PID {} CPU unavailable: {}'.format(container, pid, exc))
                     continue
+                start_times.append(start)
                 now = time.monotonic()
                 readable += 1
                 current[(container, pid)] = (ticks, start, now)
@@ -317,6 +429,22 @@ class Sampler:
                 if old and start == old[1] and now > old[2] and ticks >= old[0]:
                     cpu += (ticks - old[0]) * 100.0 / self.hz / (now - old[2])
                     measured += 1
+                if not pss_denied:
+                    try:
+                        pss = read_pss_kib(self.proc_root, pid)
+                    except FileNotFoundError:
+                        # Exited between the stat and smaps read: same ordinary churn.
+                        pass
+                    except PermissionError:
+                        # A different UID owns the process: read the same PSS from
+                        # inside the container for the whole tree in one scan.
+                        pss_denied = True
+                    except (OSError, ValueError) as exc:
+                        failures.append('{} PID {} PSS unavailable: {}'.format(container, pid, exc))
+                        pss_bad = True
+                    else:
+                        pss_kib += pss
+                        pss_readable += 1
             # `measured` counts the PIDs whose rate is actually known this round: a
             # freshly seen PID contributes nothing yet, but it no longer wipes out
             # the reading of the PIDs that were already being measured.
@@ -328,6 +456,33 @@ class Sampler:
                     '{}: all {} PID(s) from docker top were gone before {} was read; '
                     'check that the PID list and the process table describe the same host'
                     .format(container, vanished, self.proc_root))
+            if pss_denied:
+                remaining = deadline - time.monotonic()
+                if not start_times:
+                    failures.append('{}: no live PID to read PSS from'.format(container))
+                else:
+                    try:
+                        pss_count, pss_total = container_pss_kib(
+                            container, start_times, remaining, self.stop)
+                    except Stopped:
+                        raise
+                    except TimeoutError:
+                        raise
+                    except Exception as exc:
+                        failures.append('{} PID tree PSS unavailable in container scan: {}'
+                                        .format(container, exc))
+                    else:
+                        if pss_count == 0:
+                            failures.append('{}: PSS scan matched no live process'.format(container))
+                        else:
+                            values['memory_gib'] = pss_total / 1048576.0
+            elif pss_bad:
+                pass
+            elif pss_readable:
+                values['memory_gib'] = pss_kib / 1048576.0
+            elif tree and readable:
+                failures.append('{}: all {} PID(s) ran away before PSS was read'
+                                .format(container, len(tree)))
             values['cpu_pct'] = None if failures or not measured else cpu
             # "No GPU holder" is the more important signal than a missing CPU
             # baseline, so it wins; CPU stays empty only while no PID of the tree

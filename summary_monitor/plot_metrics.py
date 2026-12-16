@@ -18,7 +18,7 @@ METRICS = (
     ("cpu_pct", "cpu", "CPU", "%", "#2563eb"),
     ("vram_mib", "vram", "VRAM", "MiB", "#7c3aed"),
     ("vram_pct", "vram_utilization", "VRAM utilization (pmon sm)", "%", "#059669"),
-    ("memory_gib", "memory", "Memory", "GiB", "#d97706"),
+    ("memory_gib", "memory", "Memory (PSS)", "GiB", "#d97706"),
 )
 WIDTH = 1000
 HEIGHT = 340

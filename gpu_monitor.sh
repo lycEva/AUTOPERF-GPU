@@ -4,9 +4,9 @@
 #
 # 采集口径（按运行模式区分统计对象）：
 #   gpu  (默认) : 只统计“占卡进程” —— 容器 PID ∩ nvidia-smi 占用 GPU 的 PID
-#                 sm%(GPU 利用率) 与 fb(显存 MiB) 按卡累加；CPU/RSS 只累加这些进程
+#                 sm%(GPU 利用率) 与 fb(显存 MiB) 按卡累加；CPU/PSS 只累加这些进程
 #   cpu         : 只统计“服务主进程树” —— 容器 init 进程及其全部后代
-#                 CPU/RSS 按整棵树累加；GPU 列记 0
+#                 CPU/PSS 按整棵树累加；GPU 列记 0
 #   auto        : 交集非空则按 gpu，否则按 cpu
 #
 # 用法：
@@ -28,7 +28,7 @@
 #
 # 输出文件（<ts> = MONITOR_TS）：
 #   gpu_<ts>.csv         每秒一行：模式 + GPU 累加指标 + 统计对象 CPU/内存累加
-#   gpu_proc_<ts>.csv    每秒每进程一行：是否占卡、是否计入统计、卡号、sm%、fb、CPU、RSS
+#   gpu_proc_<ts>.csv    每秒每进程一行：是否占卡、是否计入统计、卡号、sm%、fb、CPU、PSS
 #   gpu_perfmon_<ts>.jtl PerfMon 兼容格式（值与旧 perfmon_*.jtl 同列结构）
 #   gpu_<ts>_summary.txt 汇总（模式、均值/峰值）
 # ============================================================================
@@ -192,19 +192,33 @@ gpu_processes() {
       }'
 }
 
-# ---- 进程 RSS / 命令 ------------------------------------------------------
+# ---- 进程 PSS / 命令 ------------------------------------------------------
+# PSS（共享页按使用进程分摊）优先读 smaps_rollup，旧内核回退 smaps。
 # 不取 ps 的 %cpu（生命周期均值，压测中不敏感）
+pss_from_proc() {
+  local p="$1" f v
+  for f in "/proc/$p/smaps_rollup" "/proc/$p/smaps"; do
+    [ -r "$f" ] || continue
+    v=$(awk '/^Pss:/{s+=$2; n++} END { if (n) printf "%d\n", s }' "$f" 2>/dev/null)
+    if [ -n "$v" ]; then
+      printf '%s\n' "$v"
+      return 0
+    fi
+  done
+  return 1
+}
+
 ps_info() {
   local list="$1"
   [ -z "$list" ] && return 0
-  ps -o pid= -o rss= -o comm= -p "$(echo "$list" | tr ' ' ',')" 2>/dev/null \
-    | awk 'NF >= 3 {
-        pid = $1; rss = $2
-        cmd = $3
-        for (i = 4; i <= NF; i++) cmd = cmd " " $i
+  ps -o pid= -o comm= -p "$(echo "$list" | tr ' ' ',')" 2>/dev/null \
+    | awk 'NF >= 2 {
+        pid = $1
+        cmd = $2
+        for (i = 3; i <= NF; i++) cmd = cmd " " $i
         gsub(/,/, "_", cmd)
         if (length(cmd) > 40) cmd = substr(cmd, 1, 40)
-        printf "%s %s %s\n", pid, rss, cmd
+        printf "%s %s\n", pid, cmd
       }'
 }
 
@@ -239,8 +253,8 @@ PID_STR="$(echo $PID_STR)"
 ROOT_PID="$(container_root_pid "$PPID_MAP")"
 TREE_STR=""
 
-echo "time,iso_time,mode,gpu_device_count,gpu_device_util_avg_pct,gpu_device_util_max_pct,gpu_mem_used_mib,gpu_mem_total_mib,proc_count,gpu_proc_sm_pct_sum,gpu_proc_mem_mib,container_proc_count,cpu_pct_sum,rss_mib_sum" > "$SUMMARY_CSV"
-echo "time,iso_time,pid,command,counted,on_gpu,gpu_index,gpu_sm_pct,gpu_mem_mib,cpu_pct,rss_mib" > "$PROC_CSV"
+echo "time,iso_time,mode,gpu_device_count,gpu_device_util_avg_pct,gpu_device_util_max_pct,gpu_mem_used_mib,gpu_mem_total_mib,proc_count,gpu_proc_sm_pct_sum,gpu_proc_mem_mib,container_proc_count,cpu_pct_sum,pss_mib_sum" > "$SUMMARY_CSV"
+echo "time,iso_time,pid,command,counted,on_gpu,gpu_index,gpu_sm_pct,gpu_mem_mib,cpu_pct,pss_mib" > "$PROC_CSV"
 : > "$PERFMON_JTL"
 
 echo "📈 监控启动"
@@ -270,7 +284,7 @@ SM_SUM_TOTAL=0
 GPUMEM_MAX=0
 CPU_SUM_TOTAL=0
 CPU_MAX=0
-RSS_MAX=0
+PSS_MAX=0
 PROC_MAX=0
 
 while [ "$STOP" -eq 0 ]; do
@@ -291,14 +305,63 @@ while [ "$STOP" -eq 0 ]; do
   PMON_OUT=$(gpu_processes)
   PS_OUT=$(ps_info "$PID_STR")
 
-  # ---- 进程表（RSS / 命令）----
-  declare -A PS_RSS=() PS_CMD=() IS_PID=()
-  while read -r p rss cmd; do
+  # ---- 进程表（PSS / 命令）----
+  declare -A PS_PSS=() PS_CMD=() IS_PID=()
+  while read -r p cmd; do
     [ -z "${p:-}" ] && continue
-    PS_RSS[$p]=$rss
     PS_CMD[$p]=$cmd
     IS_PID[$p]=1
   done <<< "$PS_OUT"
+
+  # 先读宿主 smaps；非 root 读不到其他 UID 进程时，进容器按 starttime 扫描。
+  PSS_FALLBACK=0
+  for p in "${!IS_PID[@]}"; do
+    if v=$(pss_from_proc "$p"); then
+      PS_PSS[$p]=$v
+    else
+      PS_PSS[$p]=""
+      PSS_FALLBACK=1
+    fi
+  done
+  if [ "$PSS_FALLBACK" -eq 1 ] && [ -z "${MONITOR_PIDS:-}" ] && [ -n "$CONTAINER" ]; then
+    declare -A PID_START=()
+    START_LIST=""
+    for p in "${!IS_PID[@]}"; do
+      st=$(awk '{line=$0; sub(/^.*\) /,"",line); split(line,a," "); print a[20]}' "/proc/$p/stat" 2>/dev/null)
+      if [ -n "${st:-}" ]; then
+        PID_START[$p]=$st
+        START_LIST="$START_LIST $st"
+      fi
+    done
+    if [ -n "$START_LIST" ]; then
+      PSS_MAP_OUT=$(docker exec --privileged -i "$CONTAINER" sh -s -- "$START_LIST" 2>/dev/null <<'PSS_SCAN'
+set -eu
+want=" $1 "
+for d in /proc/[0-9]*; do
+  [ -r "$d/stat" ] || continue
+  start=$(awk '{line=$0; sub(/^.*\) /,"",line); split(line,a," "); print a[20]}' "$d/stat")
+  case " $want " in
+    *" $start "*) ;;
+    *) continue ;;
+  esac
+  [ -r "$d/smaps" ] || { echo "PSS unavailable: $d/smaps" >&2; exit 3; }
+  pss=$(awk '/^Pss:/{s+=$2; n++} END { if (n) printf "%d\n", s; else exit 1 }' "$d/smaps") || exit 3
+  printf '%s %s\n' "$start" "$pss"
+done
+PSS_SCAN
+) || PSS_MAP_OUT=""
+      declare -A START_PSS=()
+      while read -r st pss; do
+        [ -n "${st:-}" ] && [ -n "${pss:-}" ] && START_PSS[$st]=$pss
+      done <<< "$PSS_MAP_OUT"
+      for p in "${!IS_PID[@]}"; do
+        st=${PID_START[$p]:-}
+        if [ -n "$st" ] && [ -n "${START_PSS[$st]:-}" ]; then
+          PS_PSS[$p]=${START_PSS[$st]}
+        fi
+      done
+    fi
+  fi
 
   # ---- 容器 CPU：/proc 增量 => 瞬时占用 ----
   declare -A PS_CPU=()
@@ -377,29 +440,29 @@ while [ "$STOP" -eq 0 ]; do
     [ -z "${IS_PID[$p]:-}" ] && continue
     CPU_SUM=$(awk -v a="$CPU_SUM" -v b="${PS_CPU[$p]:-0}" 'BEGIN { printf "%.2f", a + b }')
   done
-  # 内存同样按主进程树累加，与 CPU 口径一致
-  RSS_SUM_KB=0
+  # 内存同样按主进程树累加 PSS，与 CPU 口径一致
+  PSS_SUM_KB=0
   for p in ${TREE_STR:-}; do
     [ -z "${IS_PID[$p]:-}" ] && continue
-    RSS_SUM_KB=$(( RSS_SUM_KB + ${PS_RSS[$p]:-0} ))
+    PSS_SUM_KB=$(( PSS_SUM_KB + ${PS_PSS[$p]:-0} ))
   done
-  RSS_SUM_MIB=$(awk -v k="$RSS_SUM_KB" 'BEGIN { printf "%.1f", k / 1024 }')
+  PSS_SUM_MIB=$(awk -v k="$PSS_SUM_KB" 'BEGIN { printf "%.1f", k / 1024 }')
 
-  echo "$NOW_MS,$ISO,$MODE_EFF,$DEV_CNT,$DEV_UTIL_AVG,$DEV_UTIL_MAX,$DEV_MEM_USED,$DEV_MEM_TOTAL,$PROC_COUNT,$SM_SUM,$FB_SUM,${#IS_PID[@]},$CPU_SUM,$RSS_SUM_MIB" >> "$SUMMARY_CSV"
+  echo "$NOW_MS,$ISO,$MODE_EFF,$DEV_CNT,$DEV_UTIL_AVG,$DEV_UTIL_MAX,$DEV_MEM_USED,$DEV_MEM_TOTAL,$PROC_COUNT,$SM_SUM,$FB_SUM,${#IS_PID[@]},$CPU_SUM,$PSS_SUM_MIB" >> "$SUMMARY_CSV"
 
   # ---- 进程明细（全部容器进程，counted 标记是否计入统计）----
   for p in "${!IS_PID[@]}"; do
     counted=0
     [ -n "${IS_COUNTED[$p]:-}" ] && counted=1
     cpu="${PS_CPU[$p]:-0}"
-    rss_mib=$(awk -v k="${PS_RSS[$p]:-0}" 'BEGIN { printf "%.1f", k / 1024 }')
+    pss_mib=$(awk -v k="${PS_PSS[$p]:-0}" 'BEGIN { printf "%.1f", k / 1024 }')
     gpu_list="${PID_GPU[$p]:-}"
     if [ -n "$gpu_list" ]; then
       for g in $gpu_list; do
-        echo "$NOW_MS,$ISO,$p,${PS_CMD[$p]:-},$counted,1,$g,${PID_SM[$p:$g]:-0},${PID_FB[$p:$g]:-0},$cpu,$rss_mib" >> "$PROC_CSV"
+        echo "$NOW_MS,$ISO,$p,${PS_CMD[$p]:-},$counted,1,$g,${PID_SM[$p:$g]:-0},${PID_FB[$p:$g]:-0},$cpu,$pss_mib" >> "$PROC_CSV"
       done
     else
-      echo "$NOW_MS,$ISO,$p,${PS_CMD[$p]:-},$counted,0,,0,0,$cpu,$rss_mib" >> "$PROC_CSV"
+      echo "$NOW_MS,$ISO,$p,${PS_CMD[$p]:-},$counted,0,,0,0,$cpu,$pss_mib" >> "$PROC_CSV"
     fi
   done
 
@@ -417,10 +480,10 @@ while [ "$STOP" -eq 0 ]; do
   for p in "${!IS_COUNTED[@]}"; do
     [ -z "${IS_PID[$p]:-}" ] && continue
     emit_perfmon "$NOW_MS" "127.0.0.1 CPU pid=$p" "${PS_CPU[$p]:-0}" >> "$PERFMON_JTL"
-    emit_perfmon "$NOW_MS" "127.0.0.1 Memory pid=$p" "$(awk -v k="${PS_RSS[$p]:-0}" 'BEGIN { printf "%d", k / 1024 }')" >> "$PERFMON_JTL"
+    emit_perfmon "$NOW_MS" "127.0.0.1 Memory pid=$p" "$(awk -v k="${PS_PSS[$p]:-0}" 'BEGIN { printf "%d", k / 1024 }')" >> "$PERFMON_JTL"
   done
   emit_perfmon "$NOW_MS" "127.0.0.1 CPU total" "$CPU_SUM" >> "$PERFMON_JTL"
-  emit_perfmon "$NOW_MS" "127.0.0.1 Memory total" "$RSS_SUM_MIB" >> "$PERFMON_JTL"
+  emit_perfmon "$NOW_MS" "127.0.0.1 Memory total" "$PSS_SUM_MIB" >> "$PERFMON_JTL"
 
   # ---- 累加统计 ----
   COUNT=$((COUNT + 1))
@@ -431,7 +494,7 @@ while [ "$STOP" -eq 0 ]; do
   [ "$PROC_COUNT" -gt "$PROC_MAX" ] && PROC_MAX=$PROC_COUNT
   CPU_SUM_TOTAL=$(awk -v a="$CPU_SUM_TOTAL" -v b="$CPU_SUM" 'BEGIN { printf "%.2f", a + b }')
   CPU_MAX=$(awk -v a="$CPU_MAX" -v b="$CPU_SUM" 'BEGIN { printf "%.2f", (b > a ? b : a) }')
-  RSS_MAX=$(awk -v a="$RSS_MAX" -v b="$RSS_SUM_MIB" 'BEGIN { printf "%.1f", (b > a ? b : a) }')
+  PSS_MAX=$(awk -v a="$PSS_MAX" -v b="$PSS_SUM_MIB" 'BEGIN { printf "%.1f", (b > a ? b : a) }')
 
   # ---- 退出条件 ----
   [ -f "$STOP_FLAG" ] && STOP=1
@@ -470,7 +533,7 @@ done
   echo "设备利用率均值    : $(awk -v s="$UTIL_SUM" -v c="$COUNT" 'BEGIN { printf "%.2f", (c ? s / c : 0) }') %（单卡峰值 $(printf '%.2f' "$UTIL_MAX")）"
   echo "进程显存累加峰值  : $GPUMEM_MAX MiB"
   echo "统计对象 CPU 均值 : $(awk -v s="$CPU_SUM_TOTAL" -v c="$COUNT" 'BEGIN { printf "%.2f", (c ? s / c : 0) }') %（峰值 $(printf '%.2f' "$CPU_MAX")）"
-  echo "统计对象内存峰值  : $RSS_MAX MiB"
+  echo "统计对象内存峰值  : $PSS_MAX MiB（PSS）"
   if [ "$MODE_LAST" = "gpu" ] && [ "$PROC_MAX" -eq 0 ]; then
     echo "⚠️ 未检测到占卡进程：若服务实际以 CPU 模式运行，请用 mode=cpu 重新采集"
   fi

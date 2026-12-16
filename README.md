@@ -8,11 +8,12 @@
 | `install.sh` | 把 `gputest` 软链进 PATH（默认 `~/.local/bin`），`--copy` / `--uninstall` / `--update-path` |
 | `run_test.sh` | 一键压测入口（bash） |
 | `apply_server_config.sh` | 改 `server_config.json` → 推入容器 → 重启 → 等端口就绪（`run_test.sh` 的配置阶段） |
+| `container_config_path.sh` | 在容器里定位 `server_config.json` 的真实路径（被上面两个脚本 source，不单独执行） |
 | `summary_monitor/collect_metrics.py` | 采样器（Python 3.7 标准库，无第三方依赖） |
 | `summary_monitor/plot_metrics.py` | 绘图（只出 PNG，系统 librsvg/Cairo 光栅化） |
 | `summary_monitor/run_direct.py` | 监控 + JMeter 生命周期 |
 
-`update_server_config.sh`（被 `apply_server_config.sh` 复用）、`update_jmx_pid.py`、`gpu_monitor.sh`（旧口径）、`yc.jmx` 为兼容保留。
+`update_server_config.sh`（被 `apply_server_config.sh` 复用）、`update_jmx_pid.py`、`gpu_monitor.sh`（旧入口，内存口径同样为 PSS）、`yc.jmx` 为兼容保留。
 
 ---
 
@@ -37,7 +38,7 @@ chmod +x bin/gputest install.sh    # 如果拷贝丢了可执行位
 | 依赖 | 自检命令 | 说明 |
 | --- | --- | --- |
 | Python 3.7+ | `python3 -V` | 只用标准库 |
-| Docker | `docker ps` | 当前用户得在 `docker` 组（采样依赖 `docker top`） |
+| Docker | `docker ps` | 当前用户得在 `docker` 组（采样依赖 `docker top`；PSS 兜底依赖 `docker exec`） |
 | NVIDIA 驱动 | `nvidia-smi` | 显存与占卡进程的唯一来源 |
 | JMeter 5.4.1 | `jmeter -v` | 找不到时用 `JMETER=/path/to/jmeter` 指定 |
 | librsvg / Cairo | 见下方说明 | 出图必需（唯一输出格式是 PNG） |
@@ -76,7 +77,7 @@ bash install.sh
 
 ```bash
 exec $SHELL -l          # 或新开终端，让 PATH 生效
-gputest --version       # gputest 1.0.0
+gputest --version       # gputest 1.1.0
 gputest doctor          # 🎉 全部就绪 即安装完成
 gputest services        # 列出 ports.json 里的服务名 → 端口
 ```
@@ -160,7 +161,7 @@ gputest run <jmx路径> <结果目录> <容器名> <JMeter线程数> <正式测�
 
 `--service` 认三类写法（精确名 / glob / 镜像名），全部走同一套通用规则（没有按某个服务写死）：
 
-| 写法 | 解析成 | 容器内配置目录 |
+| 写法 | 解析成 | 推导出的容器内配置目录 |
 | --- | --- | --- |
 | `fs` | `fs`（精确 key） | `/hexapp/ai-fs-serving/conf/server_config.json` |
 | `fs*` / `tab*` | 唯一命中的 key；0 或多命中直接报错 | 用解析后的 key 拼：`/hexapp/ai-<key>-serving/…` |
@@ -170,8 +171,16 @@ gputest run <jmx路径> <结果目录> <容器名> <JMeter线程数> <正式测�
 - 容器名仍是**精确的 docker 容器名**（如 `fs_3.0.0`）；镜像名只用来推服务名和配置目录，不会去查容器。
 - 名字里出现 `-serving` 之外的段按分隔符兜底：`ai-valuation-extract-serving` → `valuation-extract`，该 key 在 `ports.json` 里不存在时照样报错。
 - 有歧义时（glob 命中多个、或分词层里有两个 key）一律拒绝，不猜端口；精确名与归一化层都命中时按精确名 > 归一化 > 分词兜底短路。
-- **推导出的目录会先向容器探测**：`docker exec … test -d` 说不存在时，自动回落到 `/hexapp/ai-<服务名>-serving`（例如 `--service ai-bsocr-serving-rs` 但容器里是 `ai-bsocr-serving`），两个都不存在则告警后仍按推导写入。显式 `--target-path` 时不做任何探测。
-- **容器内目录仍然只是约定**，不是保证：真机上也有 WorkingDir 不是 `/hexapp/<镜像名>` 的镜像（如 `ai-valuation-extract-serving` 的配置在 `/opt/app/config`）。推导结果和现场不一致时，用 `--config-target-path` 显式指定，别指望归一化帮你猜对。
+- **上表第三列只是推导起点，真实路径以容器实况为准**（`container_config_path.sh`），按可信度从高到低解析：
+  1. 容器镜像名：`docker inspect` 得到 `ai-fs-serving-rs` → `/hexapp/ai-fs-serving-rs/conf/server_config.json`（目录存在才算）；
+  2. 推导出的目录在容器里已存在；
+  3. 另一套命名约定推出的目录已存在（如 `--service ai-bsocr-serving-rs` 但容器里是 `ai-bsocr-serving`）；
+  4. 容器主进程（PID 1）的工作目录下有 `conf/`（entrypoint 通常 `cd` 到服务根目录）；
+  5. 容器里已有的 `/hexapp/*/conf/server_config.json`，能按服务名唯一匹配时用它。
+- 所以 `--service fs` + 容器 `fs-rs`（镜像 `ai-fs-serving-rs`）会写进 `/hexapp/ai-fs-serving-rs`，不会再按约定凭空造一个没人读的 `ai-fs-serving` 然后重启。
+- 容器里明明有配置文件、却一个都对不上服务名，或有多个都对得上：**直接失败并列出候选**，不猜也不写；显式 `--target-path` / `--config-target-path` 时不做任何探测。
+- `docker cp` 之后会回读校验（`docker cp 容器:路径` 拉回临时文件 + `cmp`）：内容不一致就不重启、直接失败；镜像不可回读时只告警。
+- **容器内目录仍然只是约定**，不是保证：真机上也有 WorkingDir 不是 `/hexapp/<镜像名>` 的镜像（如 `ai-valuation-extract-serving` 的配置在 `/opt/app/config`）。解析结果和现场不一致时，用 `--config-target-path` 显式指定。
 
 | 选项 | 说明 |
 | --- | --- |
@@ -184,7 +193,7 @@ gputest run <jmx路径> <结果目录> <容器名> <JMeter线程数> <正式测�
 | `--monitor-timeout <秒>` | 单轮采样 deadline，正数、可带小数，默认 2 |
 | `--server-config <文件>` | 本地 `server_config.json` 路径，给了就先进配置阶段 |
 | `--config-workers <整数>` / `--config-threads <整数>` | 写入服务配置的 workers / threads，非负整数 |
-| `--config-target-path <容器内绝对路径>` | 目标路径，默认按服务名推导：镜像名用其自身作目录（`ai-fs-serving-rs` → `/hexapp/ai-fs-serving-rs/conf/server_config.json`），其余按 `/hexapp/ai-<服务名>-serving/conf/server_config.json` |
+| `--config-target-path <容器内绝对路径>` | 目标路径。默认按服务名推导（镜像名用其自身作目录，其余按 `/hexapp/ai-<服务名>-serving/conf/server_config.json`），但**最终以容器实况为准**：镜像名目录 → 已存在的推导目录 → 备选目录 → 主进程 cwd → 容器内已有配置（见上文解析顺序）；给了本选项就不做任何探测 |
 | `--config-wait <整数秒>` | 重启后等端口就绪的上限，默认 30；`0` 表示不等 |
 | `--config-settle <整数秒>` | 就绪后再稳定几秒，默认 5 |
 
@@ -222,13 +231,14 @@ bash apply_server_config.sh ./server_config.json svc-b svc-b 2 4 \
 | CPU 利用率 | `cpu_pct` | % | 容器主进程树（`docker top` 的 pid/ppid 展开全部后代）读 `/proc/<pid>/stat` 的 utime+stime 增量，合计可 >100% |
 | 显存占用 | `vram_mib` | MiB | 占卡进程的 `nvidia-smi --query-compute-apps` 的 used_memory |
 | 显存利用率 | `vram_pct` | % | 占卡进程的 `nvidia-smi pmon -c 1 -s um` 的 **`sm` 列累加**，`-` 按 0% |
-| 内存 | `memory_gib` | GiB | 容器主进程树的 RSS 合计（共享页可能重复计入，不是 cgroup 内存） |
+| 内存 | `memory_gib` | GiB | 容器主进程树的 PSS 合计（共享页按使用进程数分摊；读 `/proc/<pid>/smaps_rollup`，旧内核回退 `/proc/<pid>/smaps`） |
 
 - **CPU/内存按「容器主进程树」，显存两项按「占卡进程」**（容器 PID ∩ GPU 进程 PID）。`docker exec` 出来的临时 shell 不属于服务树，不计入。
+- 内存口径是 **PSS**，不是 RSS 也不是 cgroup 内存：共享页按使用者分摊，避免同一份库在每个进程里重复累加。宿主用户能读 `/proc/<pid>/smaps_rollup`（新内核）或 `/proc/<pid>/smaps`（旧内核）时直接读；非 root 用户读不到其他 UID 进程的 smaps 时，自动在目标容器内执行一次只读的 `docker exec --privileged` 扫描（按进程 starttime 匹配主进程树，兼容独立 PID 命名空间），仍受同一个 `--monitor-timeout` 约束。两条路都失败时内存留空并记 `partial`，**不会回退成 RSS**。
 - `vram_pct` 是 SM 计算利用率，不是显存占比；显存用了多少看 `vram_mib`。多卡多进程累加可 >100%。
 - 没有占卡进程时状态 `no_gpu_processes`，显存记 0，CPU/内存照常统计。
 - CPU 是增量速率，进程在 `docker top` 快照与读 `/proc` 之间退出属于正常现象（按请求 fork 子进程池的服务每轮都会发生）：这种 PID 直接跳过，不算失败。只有整棵树的 PID **一个都读不到**才判 `partial`，因为那说明 PID 列表和 `/proc` 对不上（PID/命名空间映射错、docker daemon 陈旧），而不是抖动。
-- 每轮并行跑 3 条命令（`docker top` + 两条 `nvidia-smi`），共用 `--monitor-timeout`；超时时相关字段**留空**并记 `timeout`，绝不填 0。`--monitor-interval` 是起点间隔，错过就跳，不补采。
+- 每轮并行跑 3 条命令（`docker top` + 两条 `nvidia-smi`），共用 `--monitor-timeout`；超时时相关字段**留空**并记 `timeout`，绝不填 0。`--monitor-interval` 是起点间隔，错过就跳，不补采。需要容器内 PSS 兜底扫描时，它会与整轮共享同一个截止时间，超时同样记 `timeout`。
 - 状态值：`ok` / `warmup`（**整棵树**都还没有 CPU 基线，留空；个别新出现的子进程只丢它自己的这一轮增量，不会把整个容器置空）/ `partial` / `no_gpu_processes` / `timeout` / `error`。
 - 施压前先成功采样一次（写 `ready.json`），预检失败**不施压**但保留失败 CSV 与日志；监控意外退出会立即停 JMeter。
 
@@ -302,7 +312,7 @@ gputest run ./a.jmx ./result svc-a 10 900 --service svc-a --monitor-containers s
 | --- | --- |
 | Linux | 按 Linux 路径与 `/proc` 实现 |
 | Python 3.7+ | 仅标准库 |
-| Docker | 运行用户须在 `docker` 组（采样依赖 `docker top`） |
+| Docker | 运行用户须在 `docker` 组（采样依赖 `docker top`；PSS 兜底依赖 `docker exec`） |
 | NVIDIA 驱动 + `nvidia-smi` | 显存与进程清单的唯一来源 |
 | JMeter 5.4.1 | 可用 `JMETER` 指定路径 |
 | librsvg / Cairo | 出图必需（唯一输出格式是 PNG） |

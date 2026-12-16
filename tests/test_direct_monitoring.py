@@ -5,7 +5,7 @@ All entrypoints run against temporary data and mocked docker/nvidia-smi/jmeter:
 no real container, GPU or business traffic is touched.
 
 The contracts are the same as the DCU/ROCm tool; only the GPU probe changes:
-  docker top                        -> container PIDs (+ RSS)
+  docker top                        -> container PIDs (+ PPID; PSS is read from /proc)
   nvidia-smi --query-compute-apps   -> PID, gpu_uuid, used_memory (MiB)
   nvidia-smi --query-gpu            -> gpu_uuid, memory.total (MiB)
 VRAM % is derived as used_memory / memory.total * 100 per (pid, card).
@@ -32,7 +32,7 @@ COLUMNS = ("timestamp", "elapsed_s", "container", "cpu_pct", "vram_mib",
 GPU_A = "GPU-11111111-1111-1111-1111-111111111111"
 GPU_B = "GPU-22222222-2222-2222-2222-222222222222"
 GPU_INDEX = {GPU_A: 0, GPU_B: 1}
-# pid -> (uuid, used_mib, pmon sm token, rss_kib)
+# pid -> (uuid, used_mib, pmon sm token, pss_kib)
 # `-` is pmon's idle marker and must count as a real 0 %, not as missing data.
 GPU_PROCS = {111: (GPU_A, 101, "11", 524288),
              112: (GPU_A, 7, "-", 524288),
@@ -52,7 +52,8 @@ class DirectMonitoringTests(unittest.TestCase):
         self.project = self.base / "project"
         self.project.mkdir()
         for name in ("run_test.sh", "apply_server_config.sh", "update_server_config.sh",
-                     "update_jmx_pid.py", "prepare_run.py", "ports.json"):
+                     "container_config_path.sh", "update_jmx_pid.py", "prepare_run.py",
+                     "ports.json"):
             if (ROOT / name).is_file():
                 shutil.copy2(ROOT / name, self.project / name)
         for name in ("summary_monitor", "tests"):
@@ -123,21 +124,77 @@ class DirectMonitoringTests(unittest.TestCase):
             if mode == "fail" or (mode == "fail_after_first" and count > 1):
                 print("mock service failure", file=sys.stderr)
                 sys.exit(7)
-            if name == "docker" and args[:1] in (["exec"], ["cp"], ["restart"]):
+            if name == "docker" and args[:1] in (["exec"], ["cp"], ["restart"], ["inspect"]):
                 root = pathlib.Path(os.environ["MOCK_CONTAINER_ROOT"])
                 if args[0] == "exec":
-                    if len(args) != 5 or args[2:4] != ["mkdir", "-p"]:
+                    if (len(args) == 8 and args[1:3] == ["--privileged", "-i"]
+                            and args[4:7] == ["sh", "-s", "--"]):
+                        # Non-root host cannot read smaps: the collector reads PSS
+                        # from inside the container, matching host starttimes.
+                        sys.stdin.read()
+                        wanted = {int(item) for item in args[7].split()}
+                        matched = total = 0
+                        for folder in pathlib.Path(os.environ["PROC_ROOT"]).iterdir():
+                            stat = folder / "stat"
+                            if not folder.name.isdigit() or not stat.is_file():
+                                continue
+                            fields = stat.read_text().rsplit(")", 1)[1].split()
+                            if int(fields[19]) not in wanted:
+                                continue
+                            pid = int(folder.name)
+                            total += 0 if pid == 100 else (2097152 if pid in (222, 333) else 524288)
+                            matched += 1
+                        print(matched, total)
+                        event(stage="end", count=count)
+                        sys.exit(0)
+                    if args[2:4] == ["mkdir", "-p"] and len(args) == 5:
+                        (root / args[4].strip("/")).mkdir(parents=True, exist_ok=True)
+                    elif args[2:4] == ["sh", "-c"]:
+                        script, extra = args[4], args[6:]
+                        if "test -d" in script:
+                            print("yes" if (root / extra[0].strip("/")).is_dir() else "no")
+                        elif "readlink" in script:
+                            cwd = os.environ.get("MOCK_PROC_CWD", "")
+                            if not cwd:
+                                sys.exit(1)
+                            print(cwd)
+                        elif "ls -d" in script:
+                            base = root / "hexapp"
+                            found = []
+                            if base.is_dir():
+                                found = sorted("/hexapp/" + str(path.relative_to(base))
+                                               for path in base.glob("*/conf/server_config.json"))
+                            for line in found:
+                                print(line)
+                            if not found:
+                                sys.exit(1)
+                        else:
+                            sys.exit("unexpected docker exec: " + " ".join(args))
+                    else:
                         sys.exit("unexpected docker exec: " + " ".join(args))
-                    (root / args[4].strip("/")).mkdir(parents=True, exist_ok=True)
                 elif args[0] == "cp":
                     if len(args) != 3:
                         sys.exit("unexpected docker cp: " + " ".join(args))
-                    container, _, remote = args[2].partition(":")
-                    if not container:
-                        sys.exit("docker cp destination must be CONTAINER:PATH")
-                    target = root / remote.strip("/")
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copyfile(args[1], target)
+                    if ":" in args[2]:
+                        container, _, remote = args[2].partition(":")
+                        if not container:
+                            sys.exit("docker cp destination must be CONTAINER:PATH")
+                        target = root / remote.strip("/")
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(args[1], target)
+                    elif ":" in args[1]:
+                        container, _, remote = args[1].partition(":")
+                        target = root / remote.strip("/")
+                        if not target.is_file():
+                            sys.exit(7)
+                        shutil.copyfile(target, args[2])
+                    else:
+                        sys.exit("docker cp needs one CONTAINER:PATH side")
+                elif args[0] == "inspect":
+                    if len(args) != 4 or args[2] != "--format":
+                        sys.exit("unexpected docker inspect: " + " ".join(args))
+                    print(os.environ.get("MOCK_IMAGE")
+                          or "repo.example.com/ai-" + args[1] + "-serving:test")
                 else:
                     if len(args) != 2:
                         sys.exit("unexpected docker restart: " + " ".join(args))
@@ -147,8 +204,8 @@ class DirectMonitoringTests(unittest.TestCase):
                 event(stage="end", count=count)
                 sys.exit(0)
             if name == "docker":
-                if len(args) != 4 or args[0] != "top" or args[2:] != ["-eo", "pid,ppid,rss"]:
-                    sys.exit("expected exactly docker top NAME -eo pid,ppid,rss")
+                if len(args) != 4 or args[0] != "top" or args[2:] != ["-eo", "pid,ppid"]:
+                    sys.exit("expected exactly docker top NAME -eo pid,ppid")
                 if args[1] == "worker-b":
                     pids = (222, 333)
                 elif args[1] == "worker-empty":
@@ -167,7 +224,7 @@ class DirectMonitoringTests(unittest.TestCase):
                     pids = pids + (555,)
                 elif mode == "churn_new_child":
                     pids = pids + (600 + count,)
-                print("PID PPID RSS")
+                print("PID PPID")
                 for pid in pids:
                     fields = ["S"] + ["0"] * 49
                     stray_only = os.environ.get("MOCK_STRAY_CPU") == "1"
@@ -181,25 +238,37 @@ class DirectMonitoringTests(unittest.TestCase):
                         ticks = 20 + 200 * count
                     fields[11], fields[12], fields[19] = str(ticks), "10", str(pid * 10)
                     folder = pathlib.Path(os.environ["PROC_ROOT"]) / str(pid)
-                    if pid in gone:
+                    gone_now = pid in gone or (mode == "missing_proc_after_first" and count > 1)
+                    if gone_now:
                         # Listed by docker top, but already exited by the time the
-                        # CPU snapshot is read -- exactly the churn under test.
-                        try:
-                            (folder / "stat").unlink()
-                        except OSError:
-                            pass
-                    elif mode == "missing_proc_after_first" and count > 1:
-                        try:
-                            (folder / "stat").unlink()
-                        except OSError:
-                            pass
+                        # PSS/CPU snapshot is read -- exactly the churn under test.
+                        for name in ("stat", "smaps"):
+                            try:
+                                (folder / name).unlink()
+                            except OSError:
+                                pass
                     else:
                         folder.mkdir(exist_ok=True)
                         (folder / "stat").write_text(
                             str(pid) + " (worker with spaces) " + " ".join(fields) + "\\n")
-                    rss = 0 if pid == 100 else (2097152 if pid == 333 else
-                                                (2097152 if pid == 222 else 524288))
-                    print(pid, 1 if pid in (100, 900) else 100, rss)
+                        pss = 0 if pid == 100 else (2097152 if pid in (222, 333) else 524288)
+                        # RSS is deliberately unrelated to PSS: the sampler must sum
+                        # only Pss lines, never Rss or Pss_Anon/File.
+                        try:
+                            (folder / "smaps").chmod(0o600)
+                        except OSError:
+                            pass
+                        (folder / "smaps").write_text(
+                            "00400000-00401000 r-xp 00000000 00:00 0\\n"
+                            "Rss: 999999 kB\\n"
+                            "Pss: %d kB\\n"
+                            "Pss_Anon: 7 kB\\n"
+                            "00401000-00402000 rw-p 00000000 00:00 0\\n"
+                            "Rss: 999999 kB\\n"
+                            "Pss: %d kB\\n" % (pss // 2, pss - pss // 2))
+                    print(pid, 1 if pid in (100, 900) else 100)
+                    if os.environ.get("MOCK_SMAPS_UNREADABLE") == "1" and not gone_now:
+                        (folder / "smaps").chmod(0)
             elif kwargs.get("kind") == "apps":
                 if mode == "unknown":
                     print("GPU process table schema changed; unsupported driver")
@@ -406,7 +475,7 @@ class DirectMonitoringTests(unittest.TestCase):
         for row in rows:
             self.assertEqual(row["container"], "worker-a")
             # 222 and 999 hold GPU memory but are not container PIDs.
-            # Memory is the whole service tree (100 + 111 + 112 + 333 = 3 GiB),
+            # Memory PSS is the whole service tree (0 + 0.5 + 0.5 + 2 = 3 GiB),
             # not only the GPU holders (1 GiB).
             self.assertAlmostEqual(float(row["memory_gib"]), 3)
             self.assertAlmostEqual(float(row["vram_mib"]), 108)
@@ -480,8 +549,28 @@ class DirectMonitoringTests(unittest.TestCase):
             self.assertAlmostEqual(float(row["vram_mib"]), 202)
             # The pmon sm% of PID 222, NOT 202 MiB of a 4000 MiB card (5.05).
             self.assertAlmostEqual(float(row["vram_pct"]), 22)
-            # Tree = 100 + 222 + 333 = 4 GiB.
+            # Tree PSS = 100 + 222 + 333 = 4 GiB.
             self.assertAlmostEqual(float(row["memory_gib"]), 4)
+
+    def test_pss_falls_back_to_container_scan_when_host_smaps_are_unreadable(self):
+        # The monitor user is only in the docker group; container processes may
+        # belong to another UID. Host smaps then fails with EACCES, and the PSS
+        # must still come from the service tree via a privileged container scan.
+        self.env["MOCK_SMAPS_UNREADABLE"] = "1"
+        result, output = self.run_collector(duration=".8")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        rows = self.rows(output)
+        self.assertGreaterEqual(len(rows), 2)
+        for row in rows:
+            self.assertAlmostEqual(float(row["memory_gib"]), 3)
+            self.assertIn(row["status"], ("warmup", "ok"), row)
+        self.assertTrue(any(row["status"] == "ok" for row in rows))
+        execs = [record for record in self.records()
+                 if record["stage"] == "start" and record["command"] == "docker"
+                 and record["argv"][:1] == ["exec"]]
+        self.assertTrue(execs, "the fallback PSS scan must run inside the container")
+        self.assertTrue(all("--privileged" in record["argv"] for record in execs))
+        self.assert_no_mock_processes()
 
     def test_external_commands_run_in_parallel(self):
         self.env["MOCK_DELAY"] = ".3"

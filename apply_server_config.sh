@@ -161,7 +161,7 @@ echo "🔌 服务端口: ${resolved_port}（${resolved_source}）"
 # ai-fs-serving-rs → /hexapp/ai-fs-serving-rs；其余按 ai-<服务名>-serving 约定）。
 # glob 不能当目录名，先用 ports.json 解析出真实服务名再拼。
 if [[ -z "$target_path" ]]; then
-  # 输出三段（TAB 分隔）：推导路径 / 约定路径（ai-<服务名>-serving）/ 解析出的服务名
+  # 三段输出各占一行：推导路径 / 备选路径（另一套命名约定）/ 解析出的服务名
   derived=$("$PYTHON_BIN" - "$BASE_DIR" "$service_name" "${ports_config:-$BASE_DIR/ports.json}" <<'PY'
 import sys
 sys.path.insert(0, sys.argv[1])
@@ -181,44 +181,46 @@ except ValueError:
     # 名字不足以推导目录（glob / 不像镜像名）：交给下面的提示
     sys.exit("无法从服务名 '{}' 推导容器内目录".format(raw))
 alt = default_target_path(key) if key else ""
-print("%s\t%s\t%s" % (path, alt, key))
+print(path)
+print(alt)
+print(key)
 PY
   ) || { echo "❌ 推导容器内目标路径失败，请用 --target-path 指定" >&2; exit 1; }
-  IFS=$'\t' read -r target_path alt_path resolved_key <<<"$derived" || true
-  if [[ "$target_path" != /* || "$target_path" == *:* ]]; then
-    echo "❌ 推导出的目标路径不合法: $target_path（请用 --target-path 指定）" >&2
+  mapfile -t derived_lines <<<"$derived"
+  derived_path=${derived_lines[0]:-}
+  alt_path=${derived_lines[1]:-}
+  resolved_key=${derived_lines[2]:-}
+  if [[ "$derived_path" != /* || "$derived_path" == *:* ]]; then
+    echo "❌ 推导出的目标路径不合法: $derived_path（请用 --target-path 指定）" >&2
     exit 1
   fi
 
   # 目录只是约定：真机上 -rs / 无后缀两种目录都存在（ai-fs-serving-rs 是前者，
-  # ai-bsocr-serving 是后者）。先问容器哪个真的存在，宁可多探一次也不要写错地方。
-  probe_dir() {
-    docker exec "$container_name" sh -c 'test -d "$1" && echo yes || echo no' _ "$1" 2>/dev/null || true
-  }
-  target_dir=${target_path%/conf/server_config.json}
-  probe=$(probe_dir "$target_dir")
-  case "$probe" in
-    yes) : ;;
-    no)
-      if [[ -n "$alt_path" && "$alt_path" != "$target_path" ]]; then
-        alt_dir=${alt_path%/conf/server_config.json}
-        alt_probe=$(probe_dir "$alt_dir")
-        if [[ "$alt_probe" == "yes" ]]; then
-          echo "⚠️ 容器里没有 $target_dir，但存在 $alt_dir —— 改用后者" >&2
-          target_path=$alt_path
-        else
-          echo "⚠️ 容器里 $target_dir 不存在，$alt_dir 也不存在；仍按推导写入。" >&2
-          echo "   若该服务的配置目录不是这个约定，请用 --target-path 显式指定。" >&2
-        fi
-      else
-        echo "⚠️ 容器里 $target_dir 不存在，仍按推导写入；目录会自动创建。" >&2
-        echo "   若该服务的配置目录不是这个约定，请用 --target-path 显式指定。" >&2
-      fi
-      ;;
-    *)
-      echo "ℹ️ 无法在容器内验证 $target_dir（docker exec 不可用或镜像无 sh），按推导写入。" >&2
-      ;;
-  esac
+  # ai-bsocr-serving 是后者）。交给 container_config_path.sh 按「容器镜像名 →
+  # 已存在的推导目录 → 备选目录 → 主进程工作目录 → 容器内已有配置」的顺序核对
+  # 实况，绝不按约定凭空 mkdir 一个没人读的目录。
+  CCP_LIB=""
+  for cand in "$BASE_DIR/container_config_path.sh" "$BASE_DIR/lib/container_config_path.sh"; do
+    if [[ -f "$cand" ]]; then CCP_LIB=$cand; break; fi
+  done
+  if [[ -z "$CCP_LIB" ]]; then
+    echo "❌ 找不到 container_config_path.sh（无法确定容器内目标路径，未改配置）" >&2
+    exit 1
+  fi
+  # shellcheck source=container_config_path.sh
+  . "$CCP_LIB"
+
+  resolved_target=""
+  if ! resolved_target=$(resolve_container_config_target \
+        "$container_name" "${resolved_key:-}" "$derived_path" "$alt_path"); then
+    echo "❌ 无法确定容器内 server_config.json 的位置（未改配置、未重启容器）" >&2
+    exit 1
+  fi
+  target_path=$resolved_target
+  if [[ "$target_path" != /* || "$target_path" == *:* ]]; then
+    echo "❌ 解析出的目标路径不合法: $target_path（请用 --target-path 指定）" >&2
+    exit 1
+  fi
   echo "📁 容器内目标路径: $target_path"
 fi
 

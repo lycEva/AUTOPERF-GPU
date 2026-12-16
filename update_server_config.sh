@@ -94,6 +94,26 @@ if [[ -z "$target_path" ]]; then
     # 只用最后一段（tdir），绝不把带 / 的原值拼进容器内路径
     target_path="/hexapp/ai-${tdir}-serving/conf/server_config.json"
   fi
+
+  # 上面只是“约定”：真机目录常常就是镜像名（ai-fs-serving-rs），按约定
+  # docker cp 会“成功”地把配置写进一个没人读的新目录。交给共用解析器核对容器实况。
+  here=$(cd -- "$(dirname -- "$0")" && pwd)
+  CCP_LIB=""
+  for cand in "$here/container_config_path.sh" "$here/lib/container_config_path.sh"; do
+    if [[ -f "$cand" ]]; then CCP_LIB=$cand; break; fi
+  done
+  if [[ -z "$CCP_LIB" ]]; then
+    echo "❌ 找不到 container_config_path.sh（无法确定容器内目标路径，未改配置）" >&2
+    exit 1
+  fi
+  # shellcheck source=container_config_path.sh
+  . "$CCP_LIB"
+  resolved_target=""
+  if ! resolved_target=$(resolve_container_config_target "$container_name" "$tdir" "$target_path"); then
+    echo "❌ 无法确定容器内 server_config.json 的位置（未改配置）" >&2
+    exit 1
+  fi
+  target_path=$resolved_target
 fi
 if [[ "$target_path" != /* ]]; then
   echo "❌ 目标路径必须是容器内绝对路径: $target_path" >&2
@@ -163,6 +183,28 @@ fi
 echo "开始复制文件到容器"
 docker cp "$config_path" "${container_name}:${target_path}"
 echo "Copied config to: ${container_name}:${target_path}"
+
+# docker cp 报成功不等于配置生效（路径不对时它照样能“成功”地写一份没人读的副本），
+# 所以回读一次，和本地逐字节比对；不一致就不重启，直接失败，别带着错配置去施压。
+readback_dir=$(mktemp -d "${TMPDIR:-/tmp}/server-config-verify.XXXXXX")
+verified=0
+if docker cp "${container_name}:${target_path}" "$readback_dir/readback.json" 2>/dev/null; then
+  if cmp -s "$config_path" "$readback_dir/readback.json"; then
+    verified=1
+    echo "✅ 回读校验通过: ${container_name}:${target_path} 与本地一致"
+  else
+    rm -rf "$readback_dir"
+    echo "❌ 回读校验失败: ${container_name}:${target_path} 的内容与 $config_path 不一致（配置未生效，未重启）" >&2
+    exit 1
+  fi
+else
+  echo "⚠️ 无法回读 ${container_name}:${target_path}，跳过一致性校验" >&2
+fi
+rm -rf "$readback_dir"
+if [[ "$verified" != 1 ]]; then
+  echo "⚠️ 配置写入未经校验，请自行确认容器内 ${target_path} 已是本次内容" >&2
+fi
+
 echo "开始重启容器"
 docker restart "$container_name"
 echo "Restarted container: $container_name"

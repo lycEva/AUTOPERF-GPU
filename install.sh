@@ -137,7 +137,8 @@ if [ "$do_copy" = 1 ]; then
   (cd "$BASE_DIR" && tar -cf - \
       --exclude='__pycache__' --exclude='*.bak.*' --exclude='.git' \
       bin run_test.sh prepare_run.py update_jmx_pid.py update_server_config.sh \
-      apply_server_config.sh ports.json summary_monitor tests README.md install.sh \
+      apply_server_config.sh container_config_path.sh ports.json summary_monitor \
+      tests README.md install.sh \
       2>/dev/null || true) | (cd "$copy_dir" && tar -xf -)
   chmod +x "$copy_dir/bin/gputest" "$copy_dir"/*.sh 2>/dev/null || true
   target="$copy_dir/bin/gputest"
